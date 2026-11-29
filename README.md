@@ -1,0 +1,118 @@
+# QueuingKong
+
+A distributed API gateway and job orchestration platform, built from scratch in Python.
+
+QueuingKong combines two systems:
+
+1. **An API gateway**: a single entry point that authenticates clients, enforces rate limits, routes and load-balances requests across backend services, and shields them from failures.
+2. **A distributed job queue**: clients submit background jobs that are queued, prioritised, scheduled and executed by independent workers, with retries, dead-letter handling and crash recovery.
+
+The core gateway and queue logic (routing, rate limiting, load balancing, circuit breaking, queueing, scheduling, worker coordination) is implemented in this repository rather than delegated to existing frameworks. FastAPI, Redis, PostgreSQL, Docker and Prometheus are used as supporting infrastructure.
+
+> **Status:** Brick 1 of 20 (project foundation). The gateway and three backend services run independently with health endpoints. The gateway does not forward requests yet; that is Brick 2. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
+
+## Architecture (current)
+
+```mermaid
+flowchart LR
+    Client([Client])
+    subgraph QueuingKong
+        GW["API Gateway<br/>:8000"]
+        US["User Service<br/>:8001"]
+        PS["Product Service<br/>:8002"]
+        NS["Notification Service<br/>:8003"]
+    end
+    Client --> GW
+    Client -. "direct (until Brick 2)" .-> US & PS & NS
+```
+
+Each application is a separate FastAPI process with its own port and configuration. They share plumbing (settings, logging, error handling, health checks) through the `core` package. See [docs/architecture.md](docs/architecture.md).
+
+## Requirements
+
+- Python 3.11 or newer
+- No external infrastructure yet. Redis and PostgreSQL arrive in Bricks 4 and 7.
+
+## Quick start
+
+```bash
+# 1. Create and activate a virtual environment
+python -m venv .venv
+.venv\Scripts\activate          # Windows
+source .venv/bin/activate       # macOS / Linux
+
+# 2. Install dependencies (runtime + test tooling)
+pip install -r requirements-dev.txt
+
+# 3. Optional: create a local configuration
+cp .env.example .env
+
+# 4. Start everything (gateway + three services, each in its own process)
+python scripts/run_all.py
+```
+
+Or start any application on its own:
+
+```bash
+python -m gateway.main                       # http://127.0.0.1:8000
+python -m services.user_service.main         # http://127.0.0.1:8001
+python -m services.product_service.main      # http://127.0.0.1:8002
+python -m services.notification_service.main # http://127.0.0.1:8003
+```
+
+Run commands from the project root so the packages are importable.
+
+Check that they are up:
+
+```bash
+curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8001/health/ready
+```
+
+Interactive API docs are at `/docs` on each application (disabled when `*_ENVIRONMENT=production`).
+
+## Testing
+
+```bash
+pytest                    # all tests
+pytest -m "not integration"  # skip the test that launches real server processes
+```
+
+## Project layout
+
+```
+QueuingKong/
+├── core/                    # Shared plumbing used by every application
+│   ├── config.py            #   Base settings (pydantic-settings, env-driven)
+│   ├── logging.py           #   Centralised logging configuration
+│   ├── errors.py            #   Uniform JSON error responses
+│   ├── health.py            #   /health and /health/ready endpoints
+│   ├── app_factory.py       #   create_app(): builds a configured FastAPI app
+│   └── server.py            #   run_server(): starts Uvicorn from settings
+├── gateway/                 # API gateway (port 8000)
+├── services/
+│   ├── user_service/        # Users (port 8001)
+│   ├── product_service/     # Product catalogue (port 8002)
+│   └── notification_service/# Notifications (port 8003)
+├── scripts/run_all.py       # Dev launcher for all applications
+├── tests/
+├── docs/                    # Architecture, configuration and API docs
+├── requirements.txt         # Pinned runtime dependencies
+└── requirements-dev.txt     # Runtime + test dependencies
+```
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Configuration](docs/configuration.md)
+- [API reference](docs/api.md)
+- [Changelog](CHANGELOG.md)
+
+## Roadmap
+
+| Phase | Bricks |
+|---|---|
+| 1. Backend foundation & gateway | ✅ 1 Foundation · 2 Reverse proxy · 3 Auth · 4 Rate limiting · 5 Load balancing |
+| 2. Reliability | 6 Circuit breaker · 7 PostgreSQL · 8 Concurrency · 9 Analytics & logging |
+| 3. Job queue & workers | 10 Message queue · 11 Queue engine · 12 Workers · 13 Retries & DLQ · 14 Scheduling · 15 Reliability |
+| 4. Production | 16 Docker · 17 Monitoring · 18 Testing & performance · 19 Security · 20 Deployment |

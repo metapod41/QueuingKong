@@ -1,0 +1,5 @@
+# Runtime dependencies. Pinned to versions verified together on Python 3.11.
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+pydantic==2.14.4
+pydantic-settings==2.16.3
