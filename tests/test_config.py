@@ -43,6 +43,7 @@ def test_environment_variables_override_defaults(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("GATEWAY_PORT", "9100")
     monkeypatch.setenv("GATEWAY_ENVIRONMENT", "staging")
     monkeypatch.setenv("GATEWAY_RELOAD", "true")
+    monkeypatch.setenv("GATEWAY_JWT_SECRET_KEY", "s" * 32)  # required outside development/testing
 
     settings = GatewaySettings(_env_file=None)
 
@@ -96,8 +97,9 @@ def test_invalid_values_fail_fast(monkeypatch: pytest.MonkeyPatch, variable: str
 
 
 def test_is_production() -> None:
-    assert GatewaySettings(_env_file=None, environment="production").is_production
-    assert not GatewaySettings(_env_file=None, environment="staging").is_production
+    secret = "s" * 32
+    assert GatewaySettings(_env_file=None, environment="production", jwt_secret_key=secret).is_production
+    assert not GatewaySettings(_env_file=None, environment="staging", jwt_secret_key=secret).is_production
 
 
 def test_gateway_has_default_routes_for_the_three_services() -> None:
@@ -144,3 +146,27 @@ def test_duplicate_startup_routes_fail_fast() -> None:
     b = ServiceRoute(name="b", prefix="/x", upstream_url="http://b")
     with pytest.raises(RouteConflictError):
         build_app(GatewaySettings(_env_file=None, services=[a, b]))
+
+
+def test_validation_errors_never_echo_secret_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A misconfigured gateway must not print its secrets while failing to start."""
+    monkeypatch.setenv("GATEWAY_JWT_SECRET_KEY", "super-secret-signing-key-do-not-print-1234")
+    monkeypatch.setenv("GATEWAY_BOOTSTRAP_ADMIN_USERNAME", "root")
+    monkeypatch.setenv("GATEWAY_BOOTSTRAP_ADMIN_PASSWORD", "RootPasswordLeak-99")  # contains the username
+
+    with pytest.raises(ValidationError) as excinfo:
+        GatewaySettings(_env_file=None)
+
+    message = str(excinfo.value)
+    assert "must not contain the username" in message
+    assert "RootPasswordLeak-99" not in message
+    assert "super-secret-signing-key" not in message
+
+
+def test_env_example_is_a_valid_configuration() -> None:
+    """Copying .env.example to .env must give a gateway that starts."""
+    from core.config import PROJECT_ROOT
+
+    settings = GatewaySettings(_env_file=PROJECT_ROOT / ".env.example")
+    assert settings.jwt_secret_key is None  # blank value means "unset", not ""
+    assert settings.bootstrap_admin_username is None

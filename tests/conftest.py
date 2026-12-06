@@ -12,6 +12,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pwdlib.hashers.argon2 import Argon2Hasher
 
 from gateway.config import GatewaySettings
 from gateway.main import build_app as build_gateway
@@ -29,9 +30,40 @@ def _client(app: FastAPI) -> Iterator[TestClient]:
         yield client
 
 
+# --- Gateway auth test defaults ------------------------------------------------
+
+TEST_JWT_SECRET = "test-signing-key-" + "x" * 32
+ADMIN_USERNAME = "admin"
+ADMIN_PASSWORD = "gateway-root-pass-1"
+# Argon2 with production parameters costs ~80 ms and 64 MiB per hash; tests
+# use minimal parameters so the suite stays fast. Never use these in production.
+FAST_HASHER = Argon2Hasher(time_cost=1, memory_cost=1024, parallelism=1)
+
+
+def gateway_settings(**overrides) -> GatewaySettings:
+    defaults = {
+        "environment": "testing",
+        "jwt_secret_key": TEST_JWT_SECRET,
+        "bootstrap_admin_username": ADMIN_USERNAME,
+        "bootstrap_admin_password": ADMIN_PASSWORD,
+    }
+    return GatewaySettings(_env_file=None, **(defaults | overrides))
+
+
+def login(client: TestClient, username: str, password: str) -> dict[str, str]:
+    """Return an Authorization header for the given account."""
+    response = client.post("/auth/token", json={"username": username, "password": password})
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+def build_test_gateway(transport: httpx.AsyncBaseTransport | None = None, **overrides) -> FastAPI:
+    return build_gateway(gateway_settings(**overrides), upstream_transport=transport, password_hasher=FAST_HASHER)
+
+
 @pytest.fixture
 def gateway_app() -> FastAPI:
-    return build_gateway(GatewaySettings(_env_file=None, environment="testing"))
+    return build_test_gateway()
 
 
 @pytest.fixture
@@ -125,21 +157,22 @@ class RecordingTransport(httpx.AsyncBaseTransport):
         return self.requests[-1]
 
 
-def gateway_settings(**overrides) -> GatewaySettings:
-    return GatewaySettings(_env_file=None, environment="testing", **overrides)
-
-
 @pytest.fixture
 def service_apps(user_app: FastAPI, product_app: FastAPI, notification_app: FastAPI) -> dict[str, FastAPI]:
     """The three services, keyed by the address the default routes point at."""
     return {"127.0.0.1:8001": user_app, "127.0.0.1:8002": product_app, "127.0.0.1:8003": notification_app}
 
 
+def _admin_client(app: FastAPI) -> Iterator[TestClient]:
+    with TestClient(app) as client:
+        client.headers.update(login(client, ADMIN_USERNAME, ADMIN_PASSWORD))
+        yield client
+
+
 @pytest.fixture
 def proxied_gateway(service_apps: dict[str, FastAPI]) -> Iterator[TestClient]:
-    """Gateway whose upstream traffic reaches the real service apps in-process."""
-    app = build_gateway(gateway_settings(), upstream_transport=HostRoutingTransport(service_apps))
-    yield from _client(app)
+    """Gateway -> real service apps in-process. Sends admin credentials by default."""
+    yield from _admin_client(build_test_gateway(HostRoutingTransport(service_apps)))
 
 
 @pytest.fixture
@@ -149,9 +182,8 @@ def recorder() -> RecordingTransport:
 
 @pytest.fixture
 def mocked_gateway(recorder: RecordingTransport) -> Iterator[TestClient]:
-    """Gateway whose upstream is a recording mock (default routes)."""
-    app = build_gateway(gateway_settings(), upstream_transport=recorder)
-    yield from _client(app)
+    """Gateway -> recording mock upstream. Sends admin credentials by default."""
+    yield from _admin_client(build_test_gateway(recorder))
 
 
 @pytest.fixture
@@ -161,12 +193,24 @@ def make_recorder() -> type[RecordingTransport]:
 
 @pytest.fixture
 def make_gateway() -> Iterator[Callable[..., TestClient]]:
-    """Factory: ``make_gateway(transport, **settings_overrides)`` -> started TestClient."""
+    """Factory: ``make_gateway(transport, **settings_overrides)`` -> started TestClient.
+
+    The client sends admin credentials unless ``as_admin=False``.
+    """
     with ExitStack() as stack:
 
-        def factory(transport: httpx.AsyncBaseTransport, *, raise_server_exceptions: bool = True, **overrides):
-            app = build_gateway(gateway_settings(**overrides), upstream_transport=transport)
-            return stack.enter_context(TestClient(app, raise_server_exceptions=raise_server_exceptions))
+        def factory(
+            transport: httpx.AsyncBaseTransport | None = None,
+            *,
+            raise_server_exceptions: bool = True,
+            as_admin: bool = True,
+            **overrides,
+        ) -> TestClient:
+            app = build_test_gateway(transport, **overrides)
+            client = stack.enter_context(TestClient(app, raise_server_exceptions=raise_server_exceptions))
+            if as_admin:
+                client.headers.update(login(client, ADMIN_USERNAME, ADMIN_PASSWORD))
+            return client
 
         yield factory
 

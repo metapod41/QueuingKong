@@ -18,7 +18,7 @@ def test_registered_service_is_routable_immediately(mocked_gateway: TestClient, 
 
     created = mocked_gateway.post("/admin/services", json=REPORTS)
     assert created.status_code == 201
-    assert created.json() == REPORTS | {"timeout_seconds": None}
+    assert created.json() == REPORTS | {"timeout_seconds": None, "public": False, "roles": [], "write_roles": []}
 
     assert mocked_gateway.get("/api/reports/2026").status_code == 200
     assert str(recorder.last.url) == "http://127.0.0.1:9100/v1/2026"

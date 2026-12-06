@@ -38,6 +38,10 @@ class BaseServiceSettings(BaseSettings):
         env_file=ENV_FILE,
         env_file_encoding="utf-8",
         extra="ignore",  # the shared .env holds other services' keys too
+        # Validation errors would otherwise echo the raw input, secrets
+        # included (SecretStr only masks values *after* validation succeeds),
+        # into startup logs and CI output.
+        hide_input_in_errors=True,
     )
 
     service_name: str

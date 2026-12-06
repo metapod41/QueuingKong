@@ -46,11 +46,11 @@ Prefix each name below, e.g. `GATEWAY_PORT`.
 
 Default routes:
 
-| Name | Prefix | Upstream |
-|---|---|---|
-| `user-service` | `/api/users` | `http://127.0.0.1:8001/users` |
-| `product-service` | `/api/products` | `http://127.0.0.1:8002/products` |
-| `notification-service` | `/api/notifications` | `http://127.0.0.1:8003/notifications` |
+| Name | Prefix | Upstream | Access |
+|---|---|---|---|
+| `user-service` | `/api/users` | `http://127.0.0.1:8001/users` | authenticated |
+| `product-service` | `/api/products` | `http://127.0.0.1:8002/products` | authenticated; writes need `admin` |
+| `notification-service` | `/api/notifications` | `http://127.0.0.1:8003/notifications` | authenticated |
 
 Route validation rules:
 
@@ -58,6 +58,10 @@ Route validation rules:
 - `prefix`: `/segment[/segment...]` using letters, digits and `._~-`. No trailing slash (one is stripped), no `.` or `..` segments. It may not start with a gateway-owned segment: `admin`, `health`, `docs`, `redoc`, `openapi.json`.
 - `upstream_url`: `http` or `https` with a host. No credentials, query string or fragment. A trailing slash is stripped.
 - `timeout_seconds`: optional, greater than 0 and at most 300. It overrides the default read/write timeout for this route.
+- `public`: optional, default `false`. If true, no credentials are required.
+- `roles`: optional list of `admin` / `user`; the caller needs one of them for every method.
+- `write_roles`: optional list; the caller also needs one of them for POST/PUT/PATCH/DELETE.
+- A public route can't declare `roles` or `write_roles`.
 
 Example, pointing the users route at another host with a longer timeout:
 
@@ -66,6 +70,27 @@ GATEWAY_SERVICES='[{"name":"user-service","prefix":"/api/users","upstream_url":"
 ```
 
 Setting `GATEWAY_SERVICES` **replaces** the default list. Include every route you want.
+
+## Authentication settings
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `GATEWAY_JWT_SECRET_KEY` | secret string | unset | HMAC key for signing access tokens. At least 32 characters for HS256, 48 for HS384, 64 for HS512. **Required** when `GATEWAY_ENVIRONMENT` is `staging` or `production`. If unset in development or testing, a random per-process key is used and a warning is logged: tokens then die on restart and aren't accepted by other gateway instances. |
+| `GATEWAY_JWT_ALGORITHM` | `HS256` \| `HS384` \| `HS512` | `HS256` | Signing algorithm. Tokens are only accepted with exactly this algorithm. |
+| `GATEWAY_JWT_ISSUER` | string | `queuingkong-gateway` | `iss` claim; checked on every token |
+| `GATEWAY_JWT_AUDIENCE` | string | `queuingkong` | `aud` claim; checked on every token |
+| `GATEWAY_ACCESS_TOKEN_TTL_MINUTES` | int, 1-1440 | `15` | Token lifetime. Short lifetimes limit the damage of a stolen token. |
+| `GATEWAY_ALLOW_SELF_REGISTRATION` | bool | `true` | Whether `POST /auth/register` is open. If false, only admins create accounts. |
+| `GATEWAY_BOOTSTRAP_ADMIN_USERNAME` | string | unset | First admin account, created at startup if it doesn't exist. An existing account is never modified. |
+| `GATEWAY_BOOTSTRAP_ADMIN_PASSWORD` | secret string | unset | At least 12 characters, and must not contain the username. Set both bootstrap variables, or neither. |
+
+Generate a signing key with:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+Blank values (`GATEWAY_JWT_SECRET_KEY=`) count as unset. Validation errors never print the offending values, so a misconfigured secret doesn't leak into startup logs.
 
 ## Service-specific settings
 

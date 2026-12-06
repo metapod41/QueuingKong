@@ -216,11 +216,116 @@ Error messages name the service but never its internal address.
 
 The registry is in-memory and per process; each gateway instance has its own copy. Routes are immutable, and registry methods never `await`, so a lookup is atomic, and an in-flight request keeps the route it resolved even if that route is replaced. Sharing the registry between instances needs persistent storage (Brick 7).
 
+## Authentication and authorization (Brick 3)
+
+The gateway is now the single place where callers are identified and permissions are checked. Backend services receive a verified identity in headers and never see credentials.
+
+```mermaid
+flowchart LR
+    C([Client]) -->|"Bearer JWT or X-API-Key"| GW
+    subgraph GW["Gateway"]
+        direction TB
+        A["authenticate_headers()<br/>exactly one credential"] --> S["AuthService<br/>verify JWT or API key<br/>load current user"]
+        S --> P["authorize_route()<br/>public / roles / write_roles"]
+        P --> X["ReverseProxy<br/>strip credentials<br/>add X-User-*"]
+        S --- U[("Users")]
+        S --- K[("API keys<br/>SHA-256 of secret")]
+    end
+    X -->|"X-User-Id, X-User-Roles, ..."| SVC["Service"]
+```
+
+### Components (`gateway/auth/`)
+
+| Module | Responsibility |
+|---|---|
+| `models.py` | `Role` (admin implies user), `UserRecord`, `ApiKeyRecord`, `Principal` (the authenticated caller of one request) |
+| `schemas.py` | HTTP bodies; password rules (12-128 characters, must not contain the username) |
+| `passwords.py` | Argon2id via pwdlib, run in worker threads behind a `CapacityLimiter`; dummy-hash timing equalization |
+| `tokens.py` | JWT issue and verify: pinned algorithm, required claims, `iss`/`aud` checks, 5 s clock-skew leeway |
+| `api_keys.py` | `qk_<key_id>_<secret>` format; SHA-256 storage; constant-time comparison |
+| `repository.py` | In-memory users and API keys (PostgreSQL in Brick 7) |
+| `service.py` | `AuthService`: register, login, authenticate, manage keys and users |
+| `dependencies.py` | `authenticate_headers()` (the one credential parser), `get_current_principal`, `require_roles(...)` |
+| `policy.py` | `authorize_route()`: route-level RBAC for proxied requests |
+| `errors.py` | Domain errors mapped to 401/403/404/409 with `WWW-Authenticate` (RFC 6750) |
+| `routes.py`, `admin_users.py` | `/auth/*` and `/admin/users` endpoints |
+
+### Two kinds of credentials
+
+| | JWT access token | API key |
+|---|---|---|
+| Obtained from | `POST /auth/token` (username and password) | `POST /auth/api-keys` (requires a JWT) |
+| Sent as | `Authorization: Bearer <token>` | `X-API-Key: qk_<id>_<secret>` |
+| Lifetime | 15 min (configurable) | Until revoked, or optional expiry (1-365 days) |
+| Stored by the gateway | Nothing (signed, self-contained) | SHA-256 of the secret only |
+| Revocation | Disable the user (checked on every request) | `DELETE /auth/api-keys/{id}` |
+| Intended for | Interactive sessions | Scripts, CI, service-to-service |
+
+A request must carry **exactly one** credential; sending both is rejected rather than guessing which identity to use.
+
+### Request flow on a proxied route
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant P as ProxyRoute
+    participant A as AuthService
+    participant Pol as authorize_route
+    participant U as Upstream
+
+    C->>P: GET /api/products (Bearer ...)
+    P->>A: authenticate_headers()
+    alt bad or expired credential
+        A-->>C: 401 + WWW-Authenticate: Bearer error="invalid_token"
+    end
+    A->>A: verify signature/claims, load user (must exist and be enabled)
+    A-->>P: Principal(roles = current roles, expanded)
+    P->>Pol: authorize(principal, route, method)
+    alt anonymous on private route
+        Pol-->>C: 401 + WWW-Authenticate: Bearer
+    else missing role
+        Pol-->>C: 403
+    end
+    P->>U: forward without Authorization/X-API-Key, plus X-User-Id/Name/Roles, X-Auth-Method
+    U-->>C: response
+```
+
+### Design decisions
+
+- **Current roles, not token roles.** The JWT carries roles for information only; authorization uses the user's current record, so disabling a user or removing a role takes effect on their next request, not when the token expires. The cost is one in-memory lookup per request (a cached database lookup later).
+- **API keys are bounded by their owner.** A key's effective roles are `key roles ∩ owner's current roles`. Demoting or disabling the owner narrows or kills every key they created.
+- **Keys can't mint keys.** Creating a key requires a JWT, so a leaked key can't create replacements that would survive its own revocation.
+- **Uniform failure messages.** Every credential failure answers "Invalid or expired credentials"; login failures answer "Incorrect username or password". The specific reason is logged for operators, never returned.
+- **Hash before check.** Registration hashes the password first, then checks for duplicates and inserts with no `await` in between, so concurrent sign-ups for one username can't both succeed.
+- **Credentials stop at the gateway.** `Authorization` and `X-API-Key` aren't forwarded; services receive `X-User-*` headers instead, and client-sent copies of those are discarded. Services can trust these headers only because, from Brick 16, nothing but the gateway can reach them.
+- **The last admin is protected.** Removing the admin role from, or disabling, the last active admin returns 409.
+
+### Route policy
+
+| Field | Effect |
+|---|---|
+| `public: true` | No credentials needed. Credentials that are sent are still validated (bad ones give 401). |
+| (default) | Any authenticated caller |
+| `roles: [...]` | Caller needs at least one of these, for every method |
+| `write_roles: [...]` | Caller *also* needs one of these for POST, PUT, PATCH and DELETE |
+
+Default: `/api/products` has `write_roles: [admin]`; the other routes require authentication only.
+
+### Endpoint protection
+
+| Path | Who |
+|---|---|
+| `/`, `/health`, `/health/ready`, `/docs` | Anyone |
+| `/auth/register`, `/auth/token` | Anyone (registration can be disabled) |
+| `/auth/me`, `/auth/api-keys` | Any authenticated caller |
+| `/admin/users`, `/admin/services` | `admin` |
+| `/api/...` | Per route policy |
+
 ## Planned evolution
 
 | Brick | Architectural change |
 |---|---|
-| 3–6 | Auth, rate limiting, load balancing and circuit breaking added to the gateway's request pipeline |
+| 4–6 | Rate limiting, load balancing and circuit breaking added to the gateway's request pipeline |
 | 7 | Repositories move to PostgreSQL |
 | 10–15 | A job queue package and worker processes are added alongside the gateway |
 

@@ -12,16 +12,22 @@ Routing rule: a request whose path starts with ``prefix`` is forwarded to
     GET /api/users/7?x=1  ->  GET http://127.0.0.1:8001/users/7?x=1
 
 To forward the path unchanged, give the upstream URL the same path as the prefix.
+
+Access policy (enforced by ``gateway.auth.policy``): routes require an
+authenticated caller unless ``public`` is set; ``roles`` restricts every
+method and ``write_roles`` additionally restricts unsafe methods.
 """
 
 import re
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from gateway.auth.models import Role
 
 # Paths owned by the gateway itself. A service may not claim them, otherwise a
 # registration could hijack the health probe or the admin API.
-RESERVED_PREFIXES = frozenset({"admin", "health", "docs", "redoc", "openapi.json"})
+RESERVED_PREFIXES = frozenset({"admin", "auth", "health", "docs", "redoc", "openapi.json"})
 
 _SEGMENT = r"[A-Za-z0-9_~-][A-Za-z0-9._~-]*"
 _PREFIX_PATTERN = re.compile(rf"^(/{_SEGMENT})+$")
@@ -36,6 +42,17 @@ class ServiceRoute(BaseModel):
     prefix: str = Field(max_length=200)
     upstream_url: str = Field(max_length=500)
     timeout_seconds: float | None = Field(default=None, gt=0, le=300)
+
+    # Secure by default: a route is private unless explicitly marked public.
+    public: bool = False
+    roles: tuple[Role, ...] = ()
+    write_roles: tuple[Role, ...] = ()
+
+    @model_validator(mode="after")
+    def _public_routes_have_no_roles(self) -> "ServiceRoute":
+        if self.public and (self.roles or self.write_roles):
+            raise ValueError("a public route cannot require roles")
+        return self
 
     @field_validator("prefix")
     @classmethod

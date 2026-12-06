@@ -1,14 +1,26 @@
 from functools import lru_cache
+from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
 from core.config import BaseServiceSettings, Port
+from gateway.auth.models import Role
+from gateway.auth.schemas import PASSWORD_MIN_LENGTH
 from gateway.routing.models import ServiceRoute
+
+# An HMAC key must be at least as long as the hash output (RFC 7518 section 3.2).
+JWT_SECRET_MIN_LENGTH = {"HS256": 32, "HS384": 48, "HS512": 64}
 
 DEFAULT_SERVICES = [
     ServiceRoute(name="user-service", prefix="/api/users", upstream_url="http://127.0.0.1:8001/users"),
-    ServiceRoute(name="product-service", prefix="/api/products", upstream_url="http://127.0.0.1:8002/products"),
+    # Any signed-in user can browse the catalogue; only admins can change it.
+    ServiceRoute(
+        name="product-service",
+        prefix="/api/products",
+        upstream_url="http://127.0.0.1:8002/products",
+        write_roles=(Role.ADMIN,),
+    ),
     ServiceRoute(
         name="notification-service",
         prefix="/api/notifications",
@@ -33,10 +45,49 @@ class GatewaySettings(BaseServiceSettings):
     upstream_max_connections: int = Field(default=100, ge=1, le=10_000)
     upstream_max_keepalive_connections: int = Field(default=20, ge=0, le=10_000)
 
+    # Authentication
+    # Signing key for access tokens. Required outside development and testing;
+    # generate one with: python -c "import secrets; print(secrets.token_urlsafe(48))"
+    jwt_secret_key: SecretStr | None = None
+    jwt_algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"
+    jwt_issuer: str = "queuingkong-gateway"
+    jwt_audience: str = "queuingkong"
+    access_token_ttl_minutes: int = Field(default=15, ge=1, le=1440)
+    allow_self_registration: bool = True
+    # Creates the first admin at startup if that username does not exist yet.
+    bootstrap_admin_username: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]{3,32}$")
+    bootstrap_admin_password: SecretStr | None = None
+
+    @field_validator("jwt_secret_key", "bootstrap_admin_username", "bootstrap_admin_password", mode="before")
+    @classmethod
+    def _blank_means_unset(cls, value: object) -> object:
+        # "GATEWAY_JWT_SECRET_KEY=" in an env file means "not configured",
+        # not "configured as an empty string".
+        return None if isinstance(value, str) and not value.strip() else value
+
     @model_validator(mode="after")
     def _check_pool_sizes(self) -> "GatewaySettings":
         if self.upstream_max_keepalive_connections > self.upstream_max_connections:
             raise ValueError("upstream_max_keepalive_connections cannot exceed upstream_max_connections")
+        return self
+
+    @model_validator(mode="after")
+    def _check_auth(self) -> "GatewaySettings":
+        if self.jwt_secret_key is None:
+            if self.environment not in ("development", "testing"):
+                raise ValueError(f"jwt_secret_key is required when environment is '{self.environment}'")
+        elif len(self.jwt_secret_key.get_secret_value()) < (minimum := JWT_SECRET_MIN_LENGTH[self.jwt_algorithm]):
+            raise ValueError(f"jwt_secret_key must be at least {minimum} characters for {self.jwt_algorithm}")
+
+        if (self.bootstrap_admin_username is None) != (self.bootstrap_admin_password is None):
+            raise ValueError("set both bootstrap_admin_username and bootstrap_admin_password, or neither")
+        if self.bootstrap_admin_password is not None:
+            # Same rules as any other account (see gateway.auth.schemas.NewPassword).
+            password = self.bootstrap_admin_password.get_secret_value()
+            if len(password) < PASSWORD_MIN_LENGTH:
+                raise ValueError(f"bootstrap_admin_password must be at least {PASSWORD_MIN_LENGTH} characters")
+            if self.bootstrap_admin_username and self.bootstrap_admin_username.lower() in password.lower():
+                raise ValueError("bootstrap_admin_password must not contain the username")
         return self
 
 

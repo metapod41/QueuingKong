@@ -1,0 +1,40 @@
+"""User administration under /admin/users (admin role required)."""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, status
+
+from gateway.auth.dependencies import get_auth_service, require_roles
+from gateway.auth.models import Role
+from gateway.auth.schemas import AdminUserCreate, AdminUserUpdate, UserPublic
+from gateway.auth.service import AuthService
+
+router = APIRouter(
+    prefix="/admin/users",
+    tags=["admin: users"],
+    dependencies=[Depends(require_roles(Role.ADMIN))],
+)
+
+Auth = Annotated[AuthService, Depends(get_auth_service)]
+
+
+@router.get("", response_model=list[UserPublic])
+async def list_users(auth: Auth) -> list[UserPublic]:
+    return [UserPublic.from_record(user) for user in auth.users.list()]
+
+
+@router.post("", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
+async def create_user(body: AdminUserCreate, auth: Auth) -> UserPublic:
+    user = await auth.create_user(body.username, body.password.get_secret_value(), frozenset(body.roles))
+    return UserPublic.from_record(user)
+
+
+@router.patch("/{username}", response_model=UserPublic)
+async def update_user(username: str, body: AdminUserUpdate, auth: Auth) -> UserPublic:
+    """Change roles and/or disable an account. Takes effect on the user's next request."""
+    user = auth.update_user(
+        username,
+        roles=frozenset(body.roles) if body.roles is not None else None,
+        disabled=body.disabled,
+    )
+    return UserPublic.from_record(user)

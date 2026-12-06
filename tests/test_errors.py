@@ -59,7 +59,9 @@ def test_unhandled_exception_returns_generic_500() -> None:
 
 
 def test_docs_are_disabled_in_production() -> None:
-    app = create_app(GatewaySettings(_env_file=None, environment="production"), title="test")
+    app = create_app(
+        GatewaySettings(_env_file=None, environment="production", jwt_secret_key="s" * 32), title="test"
+    )
     with TestClient(app) as client:
         assert client.get("/docs").status_code == 404
         assert client.get("/openapi.json").status_code == 404

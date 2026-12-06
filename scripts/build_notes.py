@@ -310,9 +310,24 @@ class MarkdownRenderer:
                             leftIndent=14, spaceAfter=6)
 
 
+def check_renderable(source_path: Path, text: str) -> None:
+    """ReportLab's built-in fonts only cover cp1252; anything else renders as a black box."""
+    problems = []
+    for number, line in enumerate(text.splitlines(), 1):
+        for char in line:
+            try:
+                char.encode("cp1252")
+            except UnicodeEncodeError:
+                problems.append(f"line {number}: U+{ord(char):04X}")
+    if problems:
+        raise SystemExit(f"{source_path.name}: characters the PDF fonts cannot render: {', '.join(problems)}")
+
+
 def build(source_path: Path) -> Path:
     renderer = MarkdownRenderer()
-    title, story = renderer.render(source_path.read_text(encoding="utf-8"))
+    text = source_path.read_text(encoding="utf-8")
+    check_renderable(source_path, text)
+    title, story = renderer.render(text)
     output = OUTPUT_DIR / f"{source_path.stem}.pdf"
     doc = NotesDocument(
         str(output),

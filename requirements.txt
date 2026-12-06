@@ -4,3 +4,5 @@ uvicorn[standard]==0.55.0
 pydantic==2.14.4
 pydantic-settings==2.16.3
 httpx==0.29.0  # gateway -> upstream HTTP client (reverse proxy)
+pyjwt==2.15.1  # JWT access tokens
+pwdlib[argon2]==0.4.2  # Argon2id password hashing (passlib is unmaintained)

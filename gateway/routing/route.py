@@ -13,6 +13,8 @@ from fastapi import HTTPException, Request, status
 from starlette.routing import BaseRoute, Match, NoMatchFound
 from starlette.types import Receive, Scope, Send
 
+from gateway.auth.dependencies import authenticate_headers
+from gateway.auth.policy import authorize_route
 from gateway.routing.registry import RouteMatch, ServiceRegistry
 
 
@@ -59,11 +61,18 @@ class ProxyRoute(BaseRoute):
         if is_unsafe_path(raw_request_path(scope)):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Path contains illegal segments")
 
-        proxy = getattr(scope["app"].state, "proxy", None)
+        state = scope["app"].state
+        proxy = getattr(state, "proxy", None)
         if proxy is None:  # lifespan has not run (or has already finished)
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Gateway is not ready")
 
-        response = await proxy.forward(Request(scope, receive), route_match)
+        request = Request(scope, receive)
+        # Authenticate whenever credentials are present, even on public routes:
+        # a bad token is reported as 401 rather than silently treated as anonymous.
+        principal = authenticate_headers(state.auth, request.headers)
+        authorize_route(principal, route_match.route, request.method)
+
+        response = await proxy.forward(request, route_match, principal)
         await response(scope, receive, send)
 
     def url_path_for(self, name: str, /, **path_params: object):  # noqa: ANN201

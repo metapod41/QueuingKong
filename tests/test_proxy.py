@@ -52,10 +52,10 @@ def test_binary_body_is_forwarded_intact(mocked_gateway: TestClient, recorder) -
 
 
 def test_end_to_end_headers_are_forwarded(mocked_gateway: TestClient, recorder) -> None:
-    mocked_gateway.get("/api/users", headers={"Authorization": "Bearer abc", "X-Custom": "1", "Accept": "text/csv"})
+    mocked_gateway.get("/api/users", headers={"X-Custom": "1", "Accept": "text/csv", "Cookie": "a=1"})
 
     headers = recorder.last.headers
-    assert headers["authorization"] == "Bearer abc"
+    assert headers["cookie"] == "a=1"
     assert headers["x-custom"] == "1"
     assert headers["accept"] == "text/csv"
 
@@ -299,3 +299,9 @@ def test_proxy_is_unavailable_before_startup(recorder) -> None:
     assert response.status_code == 503
     assert response.json()["error"]["message"] == "Gateway is not ready"
     assert recorder.requests == []
+
+
+def test_tls_context_is_built_once_per_process() -> None:
+    from gateway.routing.proxy import shared_ssl_context
+
+    assert shared_ssl_context() is shared_ssl_context()

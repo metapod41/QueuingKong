@@ -1,19 +1,23 @@
 """Admin API for registering services at runtime.
 
-WARNING: these endpoints are unauthenticated until Brick 3 adds an admin
-role. Anyone who can reach them can point a prefix at an arbitrary URL, so
-until then the gateway should only listen on a trusted interface (the default
-is 127.0.0.1).
+Every endpoint requires the ``admin`` role: whoever controls the registry
+controls where all traffic goes.
 """
 
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
+from gateway.auth.dependencies import require_roles
+from gateway.auth.models import Role
 from gateway.routing.models import ServiceRoute
 from gateway.routing.registry import RouteConflictError, RouteNotFoundError, ServiceRegistry
 
-router = APIRouter(prefix="/admin/services", tags=["admin: services"])
+router = APIRouter(
+    prefix="/admin/services",
+    tags=["admin: services"],
+    dependencies=[Depends(require_roles(Role.ADMIN))],
+)
 
 
 def get_registry(request: Request) -> ServiceRegistry:

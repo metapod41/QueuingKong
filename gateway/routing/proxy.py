@@ -11,6 +11,12 @@ the upstream response back, adjusting only what a proxy must:
 * ``Location`` headers pointing at the upstream are rewritten to the gateway's
   address, so redirects never leak internal hostnames.
 
+* Credentials (``Authorization``, ``X-API-Key``) are consumed by the gateway
+  and *not* forwarded. The verified identity travels instead in
+  ``X-User-Id``, ``X-User-Name``, ``X-User-Roles`` and ``X-Auth-Method``;
+  copies of those headers sent by the client are discarded, so they cannot be
+  spoofed through the gateway.
+
 The method, the rest of the headers, the raw path, the raw query string and
 the body are forwarded unchanged. The response body is streamed back chunk by
 chunk rather than buffered, so a large download never has to fit in the
@@ -22,7 +28,9 @@ connection pool exhausted).
 """
 
 import logging
+import ssl
 from collections.abc import AsyncIterator, Iterable
+from functools import cache
 
 import httpx
 from fastapi import Request, status
@@ -30,6 +38,7 @@ from starlette.responses import Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from core.errors import error_response
+from gateway.auth.models import Principal
 from gateway.config import GatewaySettings
 from gateway.routing.registry import RouteMatch
 
@@ -49,9 +58,16 @@ HOP_BY_HOP_HEADERS = frozenset(
     }
 )
 
-# Recomputed or replaced by the proxy rather than copied from the client.
-_REQUEST_HEADERS_SET_BY_PROXY = frozenset(
-    {"host", "content-length", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-prefix"}
+# Identity headers the gateway vouches for. Upstreams may trust them only
+# because nothing but the gateway can reach the upstreams (network isolation
+# arrives with Docker in Brick 16).
+IDENTITY_HEADERS = frozenset({"x-user-id", "x-user-name", "x-user-roles", "x-auth-method"})
+
+# Recomputed, replaced or consumed by the proxy rather than copied from the client.
+_REQUEST_HEADERS_SET_BY_PROXY = (
+    frozenset({"host", "content-length", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-prefix"})
+    | frozenset({"authorization", "x-api-key"})
+    | IDENTITY_HEADERS
 )
 
 
@@ -69,7 +85,9 @@ def _end_to_end(headers: list[tuple[str, str]], also_drop: frozenset[str] = froz
     return [(name, value) for name, value in headers if name.lower() not in drop]
 
 
-def build_upstream_headers(request: Request, match: RouteMatch) -> list[tuple[str, str]]:
+def build_upstream_headers(
+    request: Request, match: RouteMatch, principal: Principal | None = None
+) -> list[tuple[str, str]]:
     incoming = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in request.headers.raw]
     headers = _end_to_end(incoming, also_drop=_REQUEST_HEADERS_SET_BY_PROXY)
 
@@ -86,6 +104,14 @@ def build_upstream_headers(request: Request, match: RouteMatch) -> list[tuple[st
         headers.append(("x-forwarded-host", host))
     headers.append(("x-forwarded-proto", request.url.scheme))
     headers.append(("x-forwarded-prefix", match.route.prefix))
+
+    if principal is not None:
+        headers += [
+            ("x-user-id", str(principal.user_id)),
+            ("x-user-name", principal.username),
+            ("x-user-roles", ",".join(sorted(principal.roles))),
+            ("x-auth-method", principal.auth_method),
+        ]
     return headers
 
 
@@ -165,7 +191,7 @@ class ReverseProxy:
         # whole exchange. A hard end-to-end deadline arrives with Brick 8.
         return httpx.Timeout(total, connect=connect, pool=connect)
 
-    async def forward(self, request: Request, match: RouteMatch) -> Response:
+    async def forward(self, request: Request, match: RouteMatch, principal: Principal | None = None) -> Response:
         route = match.route
         query = request.scope.get("query_string", b"")
         url = match.upstream_url + (f"?{query.decode('latin-1')}" if query else "")
@@ -178,7 +204,7 @@ class ReverseProxy:
         upstream_request = self._client.build_request(
             request.method,
             url,
-            headers=build_upstream_headers(request, match),
+            headers=build_upstream_headers(request, match, principal),
             content=body,
             timeout=self._timeout_for(match),
         )
@@ -209,6 +235,17 @@ class ReverseProxy:
         return UpstreamStreamingResponse(upstream, response_headers, route.name)
 
 
+@cache
+def shared_ssl_context() -> ssl.SSLContext:
+    """One TLS context per process.
+
+    Building one loads and parses the whole CA bundle, which takes around
+    0.4 s. Contexts are safe to share between clients, so every client in the
+    process reuses this one.
+    """
+    return httpx.create_ssl_context()
+
+
 def create_upstream_client(
     settings: GatewaySettings, transport: httpx.AsyncBaseTransport | None = None
 ) -> httpx.AsyncClient:
@@ -224,6 +261,7 @@ def create_upstream_client(
             max_keepalive_connections=settings.upstream_max_keepalive_connections,
         ),
         timeout=settings.upstream_timeout_seconds,
+        verify=shared_ssl_context(),
         follow_redirects=False,  # redirects are the client's business; relay them
         trust_env=False,  # ignore HTTP(S)_PROXY env vars: upstreams are internal
     )

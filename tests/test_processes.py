@@ -70,6 +70,9 @@ def test_all_applications_run_as_independent_processes() -> None:
             env = {**os.environ, f"{prefix}PORT": str(ports[module]), f"{prefix}ENVIRONMENT": "testing"}
             if module == "gateway.main":
                 env["GATEWAY_SERVICES"] = gateway_routes
+                env["GATEWAY_JWT_SECRET_KEY"] = "integration-test-signing-key-0123456789"
+                env["GATEWAY_BOOTSTRAP_ADMIN_USERNAME"] = "root"
+                env["GATEWAY_BOOTSTRAP_ADMIN_PASSWORD"] = "integration-pass-01"
             processes.append(
                 subprocess.Popen(
                     [sys.executable, "-m", module],
@@ -87,13 +90,20 @@ def test_all_applications_run_as_independent_processes() -> None:
             assert response.json()["service"] == service_name
             assert response.json()["environment"] == "testing"
 
-        # Routing over real TCP: client -> gateway -> each service.
+        # Routing over real TCP: client -> gateway -> each service, authenticated.
         gateway = f"http://127.0.0.1:{gateway_port}"
-        created = httpx.post(f"{gateway}/api/users", json={"username": "carol", "email": "carol@example.com"})
+        assert httpx.get(f"{gateway}/api/users").status_code == 401  # anonymous
+        token = httpx.post(
+            f"{gateway}/auth/token", json={"username": "root", "password": "integration-pass-01"}
+        ).json()["access_token"]
+        auth = {"Authorization": f"Bearer {token}"}
+        created = httpx.post(
+            f"{gateway}/api/users", json={"username": "carol", "email": "carol@example.com"}, headers=auth
+        )
         assert created.status_code == 201
-        assert httpx.get(f"{gateway}/api/users/{created.json()['id']}").json()["username"] == "carol"
-        assert httpx.get(f"{gateway}/api/products", params={"in_stock": "true"}).status_code == 200
-        assert httpx.get(f"{gateway}/api/notifications").status_code == 200
+        assert httpx.get(f"{gateway}/api/users/{created.json()['id']}", headers=auth).json()["username"] == "carol"
+        assert httpx.get(f"{gateway}/api/products", params={"in_stock": "true"}, headers=auth).status_code == 200
+        assert httpx.get(f"{gateway}/api/notifications", headers=auth).status_code == 200
 
         # Independence: stopping the user service leaves everything else serving,
         # and the gateway reports the outage as 502 instead of hanging or crashing.
@@ -101,10 +111,10 @@ def test_all_applications_run_as_independent_processes() -> None:
         processes[1].wait(timeout=10)
         for url, _ in endpoints[:1] + endpoints[2:]:
             assert httpx.get(url, timeout=2.0).status_code == 200
-        outage = httpx.get(f"{gateway}/api/users", timeout=10.0)
+        outage = httpx.get(f"{gateway}/api/users", headers=auth, timeout=10.0)
         assert outage.status_code == 502
         assert outage.json()["error"]["message"] == "Service 'user-service' is unavailable"
-        assert httpx.get(f"{gateway}/api/products").status_code == 200
+        assert httpx.get(f"{gateway}/api/products", headers=auth).status_code == 200
     finally:
         for process in processes:
             if process.poll() is None:

@@ -47,6 +47,8 @@ Proxied requests get exactly the service's responses (status, headers, body), do
 | Status | When |
 |---|---|
 | `400` | The path contains `.`/`..` segments, a backslash or a NUL byte (including percent-encoded forms) |
+| `401` | No credentials on a private route, or invalid, expired or revoked credentials. Includes `WWW-Authenticate: Bearer ...` |
+| `403` | Authenticated, but missing a role the route requires |
 | `404` | No registered prefix matches the path |
 | `502` | The service is unreachable or returned a malformed response |
 | `503` | The gateway's upstream connection pool is exhausted, or the gateway is still starting |
@@ -56,9 +58,56 @@ Proxied requests get exactly the service's responses (status, headers, body), do
 
 `X-Forwarded-For` (client address appended to any existing chain), `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Prefix` (the matched prefix, for example `/api/users`).
 
+For authenticated callers: `X-User-Id` (UUID), `X-User-Name`, `X-User-Roles` (comma-separated, including implied roles, for example `admin,user`), `X-Auth-Method` (`jwt` or `api_key`). Client-supplied copies of these headers are always removed. `Authorization` and `X-API-Key` aren't forwarded.
+
+### Authentication
+
+Send exactly one of:
+
+```
+Authorization: Bearer <access_token>
+X-API-Key: qk_<key_id>_<secret>
+```
+
+| Method | Path | Auth | Success | Errors |
+|---|---|---|---|---|
+| `POST` | `/auth/register` | none | `201` user | `403` registration disabled, `409` username taken, `422` invalid |
+| `POST` | `/auth/token` | none | `200` `{"access_token", "token_type": "bearer", "expires_in"}`, `Cache-Control: no-store` | `401` incorrect username or password |
+| `GET` | `/auth/me` | any | `200` user + `auth_method`, `effective_roles`, `api_key_id` | `401` |
+| `POST` | `/auth/api-keys` | **JWT only** | `201` key info + `api_key` (**shown once**) | `401`, `403` (called with an API key, or roles beyond your own) |
+| `GET` | `/auth/api-keys` | any | `200` your keys (never the secret) | `401` |
+| `DELETE` | `/auth/api-keys/{key_id}` | any | `204` (idempotent) | `404` not found or not yours (admins may revoke any key) |
+
+Bodies:
+
+```json
+POST /auth/register   {"username": "dana", "password": "Sunflower-Fields-9"}
+POST /auth/token      {"username": "dana", "password": "Sunflower-Fields-9"}
+POST /auth/api-keys   {"name": "ci", "roles": ["user"], "expires_in_days": 90}
+```
+
+Rules: usernames are 3-32 characters of letters, digits and `._-`, unique ignoring case. Passwords are 12-128 characters and must not contain the username. Key `roles` default to all of the owner's roles and can't exceed them.
+
+### Admin: users
+
+Requires the `admin` role.
+
+| Method | Path | Success | Errors |
+|---|---|---|---|
+| `GET` | `/admin/users` | `200` list | |
+| `POST` | `/admin/users` | `201` | `409` taken, `422` invalid |
+| `PATCH` | `/admin/users/{username}` | `200` | `404`, `409` would remove the last active admin |
+
+```json
+POST  /admin/users          {"username": "ops", "password": "...", "roles": ["admin"]}
+PATCH /admin/users/dana     {"roles": ["admin"], "disabled": false}
+```
+
+Role and status changes take effect on the user's next request, including requests with tokens and API keys they already hold.
+
 ### Admin: service registry
 
-> **Unauthenticated until Brick 3.** Anyone who can reach these endpoints can redirect traffic. Keep the gateway bound to a trusted interface.
+Requires the `admin` role.
 
 | Method | Path | Success | Errors |
 |---|---|---|---|
@@ -71,7 +120,8 @@ Proxied requests get exactly the service's responses (status, headers, body), do
 Route body:
 
 ```json
-{"name": "reports", "prefix": "/api/reports", "upstream_url": "http://10.0.0.9:9000/v1", "timeout_seconds": 30}
+{"name": "reports", "prefix": "/api/reports", "upstream_url": "http://10.0.0.9:9000/v1",
+ "timeout_seconds": 30, "public": false, "roles": [], "write_roles": ["admin"]}
 ```
 
 Changes take effect for the next request. A request already in flight finishes against the route it started with. Registrations are in memory: they're lost on restart and not shared between gateway instances (persistence comes in Brick 7).

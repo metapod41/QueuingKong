@@ -5,6 +5,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
+Brick 3: authentication and authorization.
+
+### Added
+- `gateway/auth/` package:
+  - Users with roles (`admin` implies `user`); passwords hashed with Argon2id (pwdlib) in a bounded worker-thread pool, with dummy-hash timing equalization for unknown usernames.
+  - JWT access tokens (PyJWT, HS256/384/512): pinned algorithm, required `exp/iat/nbf/sub/iss/aud/jti/typ` claims, issuer and audience checks, 15-minute default lifetime.
+  - API keys `qk_<key_id>_<secret>`: 256-bit secrets stored only as SHA-256, constant-time verification, optional expiry, revocation, last-used tracking, role subsets bounded by the owner's current roles. Creating keys requires a JWT.
+  - Single credential parser for `Authorization: Bearer` and `X-API-Key`, with exactly one credential per request.
+  - FastAPI dependencies `get_current_principal` and `require_roles(...)`; domain errors mapped to 401 (with RFC 6750 `WWW-Authenticate`), 403, 404 and 409.
+  - Endpoints: `POST /auth/register`, `POST /auth/token`, `GET /auth/me`, `POST|GET /auth/api-keys`, `DELETE /auth/api-keys/{id}`, `GET|POST /admin/users`, `PATCH /admin/users/{username}`.
+  - Bootstrap admin from configuration; the last active admin can't be removed or disabled.
+- Route-level RBAC on proxied routes: `public`, `roles`, `write_roles`. Default: product writes require `admin`.
+- Verified identity forwarded upstream as `X-User-Id`, `X-User-Name`, `X-User-Roles`, `X-Auth-Method`. Client-sent copies are removed, and credentials aren't forwarded.
+- Settings: `GATEWAY_JWT_*`, `GATEWAY_ACCESS_TOKEN_TTL_MINUTES`, `GATEWAY_ALLOW_SELF_REGISTRATION`, `GATEWAY_BOOTSTRAP_ADMIN_*`. A signing key is required outside development and testing, with a minimum length per algorithm.
+- About 120 new tests: token forgery, expiry, alg-none and algorithm confusion, key tampering, revocation, role changes, identity spoofing, last-admin protection, and concurrent duplicate registration.
+
+### Changed
+- `/admin/services` now requires the `admin` role.
+- `/auth` is a reserved gateway prefix.
+- Proxied routes require authentication by default.
+- Settings validation errors no longer include input values (`hide_input_in_errors`). Previously a failed startup could print secrets, such as the bootstrap password, to the logs.
+- Blank values for optional secrets in env files count as unset.
+- One shared TLS context per process for upstream clients. Building one costs about 0.4 s, and sharing it also cut the test suite from 41 s to 11 s.
+
 ## [0.2.0] - 2026-12-06
 
 Brick 2: reverse proxy and request routing.

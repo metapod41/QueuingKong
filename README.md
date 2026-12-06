@@ -9,7 +9,7 @@ QueuingKong combines two systems:
 
 The core gateway and queue logic (routing, rate limiting, load balancing, circuit breaking, queueing, scheduling, worker coordination) is implemented in this repository rather than delegated to existing frameworks. FastAPI, Redis, PostgreSQL, Docker and Prometheus are used as supporting infrastructure.
 
-> **Status:** Brick 2 of 20 (reverse proxy and routing). Clients reach all three backend services through the gateway, which routes by path prefix over a pooled async HTTP client and supports runtime service registration. Authentication arrives in Brick 3. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
+> **Status:** Brick 3 of 20 (authentication and authorization). Clients reach the three backend services through the gateway, which authenticates them with JWTs or API keys, enforces role-based access per route, and forwards a verified identity to the services. Rate limiting arrives in Brick 4. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
 
 ## Architecture (current)
 
@@ -23,12 +23,13 @@ flowchart LR
         NS["Notification Service<br/>:8003"]
     end
     Client --> GW
+    Client -. "Bearer JWT / X-API-Key" .-> GW
     GW -->|"/api/users/*"| US
     GW -->|"/api/products/*"| PS
     GW -->|"/api/notifications/*"| NS
 ```
 
-Each application is a separate FastAPI process with its own port and configuration. The gateway owns `/`, `/health` and `/admin/services`, and forwards everything under a registered prefix to the matching service. They share plumbing (settings, logging, error handling, health checks) through the `core` package. See [docs/architecture.md](docs/architecture.md).
+Each application is a separate FastAPI process with its own port and configuration. The gateway owns `/`, `/health`, `/auth/*` and `/admin/*`. It authenticates each request, checks the route's access policy, and forwards everything under a registered prefix to the matching service with the caller's verified identity. They share plumbing (settings, logging, error handling, health checks) through the `core` package. See [docs/architecture.md](docs/architecture.md).
 
 ## Requirements
 
@@ -46,8 +47,11 @@ source .venv/bin/activate       # macOS / Linux
 # 2. Install dependencies (runtime + test tooling)
 pip install -r requirements-dev.txt
 
-# 3. Optional: create a local configuration
+# 3. Create a local configuration and set a first admin account
 cp .env.example .env
+#    then edit .env, e.g.:
+#    GATEWAY_BOOTSTRAP_ADMIN_USERNAME=admin
+#    GATEWAY_BOOTSTRAP_ADMIN_PASSWORD=<at least 12 chars, not containing "admin">
 
 # 4. Start everything (gateway + three services, each in its own process)
 python scripts/run_all.py
@@ -64,14 +68,24 @@ python -m services.notification_service.main # http://127.0.0.1:8003
 
 Run commands from the project root so the packages are importable.
 
-Check that they are up, then use the services through the gateway:
+Check that they are up, sign in, then use the services through the gateway:
 
 ```bash
 curl http://127.0.0.1:8000/health
-curl http://127.0.0.1:8000/api/users
-curl -X POST http://127.0.0.1:8000/api/products      -H "Content-Type: application/json" -d '{"name": "Desk", "price": "199.00", "stock": 3}'
-curl http://127.0.0.1:8000/admin/services          # registered routes
+
+# Create an account and get a token (or log in as the bootstrap admin)
+curl -X POST http://127.0.0.1:8000/auth/register      -H "Content-Type: application/json" -d '{"username": "dana", "password": "Sunflower-Fields-9"}'
+curl -X POST http://127.0.0.1:8000/auth/token      -H "Content-Type: application/json" -d '{"username": "dana", "password": "Sunflower-Fields-9"}'
+
+TOKEN=<access_token from the response>
+curl http://127.0.0.1:8000/api/products -H "Authorization: Bearer $TOKEN"
+
+# Long-lived credential for scripts
+curl -X POST http://127.0.0.1:8000/auth/api-keys -H "Authorization: Bearer $TOKEN"      -H "Content-Type: application/json" -d '{"name": "laptop"}'
+curl http://127.0.0.1:8000/api/users -H "X-API-Key: qk_..."
 ```
+
+Writing products and the `/admin/*` APIs need the `admin` role.
 
 Interactive API docs are at `/docs` on each application (disabled when `*_ENVIRONMENT=production`).
 
@@ -94,6 +108,7 @@ QueuingKong/
 │   ├── app_factory.py       #   create_app(): builds a configured FastAPI app
 │   └── server.py            #   run_server(): starts Uvicorn from settings
 ├── gateway/                 # API gateway (port 8000)
+│   ├── auth/                #   Users, JWTs, API keys, RBAC, /auth and /admin/users
 │   └── routing/             #   Service registry, proxy route, reverse proxy, admin API
 ├── services/
 │   ├── user_service/        # Users (port 8001)
@@ -121,7 +136,7 @@ QueuingKong/
 
 | Phase | Bricks |
 |---|---|
-| 1. Backend foundation & gateway | ✅ 1 Foundation · ✅ 2 Reverse proxy · 3 Auth · 4 Rate limiting · 5 Load balancing |
+| 1. Backend foundation & gateway | ✅ 1 Foundation · ✅ 2 Reverse proxy · ✅ 3 Auth · 4 Rate limiting · 5 Load balancing |
 | 2. Reliability | 6 Circuit breaker · 7 PostgreSQL · 8 Concurrency · 9 Analytics & logging |
 | 3. Job queue & workers | 10 Message queue · 11 Queue engine · 12 Workers · 13 Retries & DLQ · 14 Scheduling · 15 Reliability |
 | 4. Production | 16 Docker · 17 Monitoring · 18 Testing & performance · 19 Security · 20 Deployment |
