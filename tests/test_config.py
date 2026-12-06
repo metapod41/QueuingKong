@@ -98,3 +98,49 @@ def test_invalid_values_fail_fast(monkeypatch: pytest.MonkeyPatch, variable: str
 def test_is_production() -> None:
     assert GatewaySettings(_env_file=None, environment="production").is_production
     assert not GatewaySettings(_env_file=None, environment="staging").is_production
+
+
+def test_gateway_has_default_routes_for_the_three_services() -> None:
+    routes = {r.name: (r.prefix, r.upstream_url) for r in GatewaySettings(_env_file=None).services}
+    assert routes == {
+        "user-service": ("/api/users", "http://127.0.0.1:8001/users"),
+        "product-service": ("/api/products", "http://127.0.0.1:8002/products"),
+        "notification-service": ("/api/notifications", "http://127.0.0.1:8003/notifications"),
+    }
+
+
+def test_gateway_routes_can_be_set_as_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "GATEWAY_SERVICES",
+        '[{"name": "users", "prefix": "/u", "upstream_url": "http://users:8001", "timeout_seconds": 2.5}]',
+    )
+    [route] = GatewaySettings(_env_file=None).services
+    assert (route.name, route.prefix, route.upstream_url, route.timeout_seconds) == (
+        "users", "/u", "http://users:8001", 2.5,
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["not json", '[{"name": "x", "prefix": "/admin", "upstream_url": "http://h"}]', '{"name": "x"}'],
+)
+def test_invalid_gateway_routes_fail_fast(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("GATEWAY_SERVICES", value)
+    with pytest.raises(Exception):  # SettingsError for bad JSON, ValidationError for bad routes
+        GatewaySettings(_env_file=None)
+
+
+def test_keepalive_pool_cannot_exceed_total_pool() -> None:
+    with pytest.raises(ValidationError, match="keepalive"):
+        GatewaySettings(_env_file=None, upstream_max_connections=10, upstream_max_keepalive_connections=20)
+
+
+def test_duplicate_startup_routes_fail_fast() -> None:
+    from gateway.main import build_app
+    from gateway.routing.models import ServiceRoute
+    from gateway.routing.registry import RouteConflictError
+
+    a = ServiceRoute(name="a", prefix="/x", upstream_url="http://a")
+    b = ServiceRoute(name="b", prefix="/x", upstream_url="http://b")
+    with pytest.raises(RouteConflictError):
+        build_app(GatewaySettings(_env_file=None, services=[a, b]))

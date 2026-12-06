@@ -7,8 +7,8 @@ import time also means tests can create a fresh, isolated app per test.
 """
 
 import logging
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 
 from fastapi import APIRouter, FastAPI
 
@@ -26,7 +26,14 @@ def create_app(
     description: str = "",
     routers: Sequence[APIRouter] = (),
     readiness_checks: Mapping[str, ReadinessCheck] | None = None,
+    resources: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
+    """Build an app.
+
+    ``resources`` is an optional async context manager factory entered at
+    startup and exited at shutdown. Applications use it to open and close
+    long-lived resources such as connection pools.
+    """
     configure_logging(settings.service_name, settings.log_level)
     logger = logging.getLogger(settings.service_name)
 
@@ -38,7 +45,8 @@ def create_app(
             __version__,
             settings.environment,
         )
-        yield
+        async with resources(app) if resources else nullcontext():
+            yield
         logger.info("Shutting down %s", settings.service_name)
 
     # Interactive API docs are useful in development but expose the full API

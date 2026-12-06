@@ -20,6 +20,11 @@ DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 # records propagate to the root handler so all output shares one format.
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 
+# httpx logs every request's full URL, query string included, at INFO. Query
+# strings can carry credentials (api_key=..., token=...), so these libraries
+# only log warnings and above.
+_QUIET_LIBRARY_LOGGERS = ("httpx", "httpcore")
+
 
 class ServiceNameFilter(logging.Filter):
     """Adds a ``service`` attribute to every record passing through a handler."""
@@ -58,8 +63,8 @@ def build_logging_config(service_name: str, level: str) -> dict[str, Any]:
         },
         "root": {"level": level, "handlers": ["console"]},
         "loggers": {
-            name: {"handlers": [], "level": level, "propagate": True}
-            for name in _UVICORN_LOGGERS
+            **{name: {"handlers": [], "level": level, "propagate": True} for name in _UVICORN_LOGGERS},
+            **{name: {"handlers": [], "level": "WARNING", "propagate": True} for name in _QUIET_LIBRARY_LOGGERS},
         },
     }
 

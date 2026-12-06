@@ -1,0 +1,20 @@
+# Interview Notes
+
+One PDF per brick, covering the concepts it introduced, its architecture decisions ("why A, not B?"), and the interview questions it could prompt, with answers.
+
+| Brick | Notes |
+|---|---|
+| 1. Project foundation | [brick-01-project-foundation.pdf](brick-01-project-foundation.pdf) |
+| 2. Reverse proxy and routing | [brick-02-reverse-proxy-routing.pdf](brick-02-reverse-proxy-routing.pdf) |
+
+## Editing
+
+The PDFs are generated. Edit the Markdown sources in [`src/`](src/), then rebuild:
+
+```bash
+pip install -r requirements-dev.txt
+python scripts/build_notes.py             # rebuild all notes
+python scripts/build_notes.py brick-01    # rebuild one
+```
+
+The supported Markdown subset is documented at the top of [`scripts/build_notes.py`](../scripts/build_notes.py).

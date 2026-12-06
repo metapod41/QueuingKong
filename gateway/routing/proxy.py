@@ -1,0 +1,229 @@
+"""Asynchronous HTTP reverse proxy.
+
+Forwards a client request to the upstream chosen by the registry and relays
+the upstream response back, adjusting only what a proxy must:
+
+* Hop-by-hop headers (RFC 9110 section 7.6.1) describe a single connection,
+  not the message, so they are dropped in both directions. This includes any
+  header the ``Connection`` header itself names.
+* ``Host`` is set to the upstream's host. The client's original host, scheme,
+  address and the matched prefix travel in ``X-Forwarded-*`` headers instead.
+* ``Location`` headers pointing at the upstream are rewritten to the gateway's
+  address, so redirects never leak internal hostnames.
+
+The method, the rest of the headers, the raw path, the raw query string and
+the body are forwarded unchanged. The response body is streamed back chunk by
+chunk rather than buffered, so a large download never has to fit in the
+gateway's memory.
+
+Transport failures become gateway errors in the standard error envelope:
+502 (cannot connect / broken response), 504 (timed out), 503 (local
+connection pool exhausted).
+"""
+
+import logging
+from collections.abc import AsyncIterator, Iterable
+
+import httpx
+from fastapi import Request, status
+from starlette.responses import Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
+
+from core.errors import error_response
+from gateway.config import GatewaySettings
+from gateway.routing.registry import RouteMatch
+
+logger = logging.getLogger(__name__)
+
+HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+# Recomputed or replaced by the proxy rather than copied from the client.
+_REQUEST_HEADERS_SET_BY_PROXY = frozenset(
+    {"host", "content-length", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-prefix"}
+)
+
+
+def _connection_tokens(headers: Iterable[tuple[str, str]]) -> set[str]:
+    """Header names listed in ``Connection`` are hop-by-hop for this message too."""
+    tokens: set[str] = set()
+    for name, value in headers:
+        if name.lower() == "connection":
+            tokens.update(token.strip().lower() for token in value.split(",") if token.strip())
+    return tokens
+
+
+def _end_to_end(headers: list[tuple[str, str]], also_drop: frozenset[str] = frozenset()) -> list[tuple[str, str]]:
+    drop = HOP_BY_HOP_HEADERS | _connection_tokens(headers) | also_drop
+    return [(name, value) for name, value in headers if name.lower() not in drop]
+
+
+def build_upstream_headers(request: Request, match: RouteMatch) -> list[tuple[str, str]]:
+    incoming = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in request.headers.raw]
+    headers = _end_to_end(incoming, also_drop=_REQUEST_HEADERS_SET_BY_PROXY)
+
+    # X-Forwarded-For is a chain: each proxy appends the address it saw. Values
+    # set by the client are untrusted; only the entries added by proxies you
+    # control are reliable (relevant for IP rate limiting in Brick 4).
+    if request.client is not None:
+        prior = ", ".join(request.headers.getlist("x-forwarded-for"))
+        chain = f"{prior}, {request.client.host}" if prior else request.client.host
+        headers = [(k, v) for k, v in headers if k.lower() != "x-forwarded-for"]
+        headers.append(("x-forwarded-for", chain))
+
+    if host := request.headers.get("host"):
+        headers.append(("x-forwarded-host", host))
+    headers.append(("x-forwarded-proto", request.url.scheme))
+    headers.append(("x-forwarded-prefix", match.route.prefix))
+    return headers
+
+
+def rewrite_location(location: str, match: RouteMatch, gateway_base_url: str) -> str:
+    """Map a redirect target inside the upstream's path space onto the gateway.
+
+    Handles absolute URLs (``http://127.0.0.1:8001/users/7``) and absolute
+    paths (``/users/7``). Targets outside the route's upstream path are left
+    alone because the gateway has no public address for them.
+    """
+    upstream_url = match.route.upstream_url
+    upstream_path = httpx.URL(upstream_url).raw_path.decode("ascii").rstrip("/")
+    public_base = gateway_base_url.rstrip("/") + match.route.prefix
+
+    def within(target: str, base: str) -> str | None:
+        if target == base:
+            return ""
+        if target.startswith(base) and target[len(base)] in "/?#":
+            return target[len(base) :]
+        return None
+
+    if (rest := within(location, upstream_url)) is not None:
+        return public_base + rest
+    if location.startswith("/") and not location.startswith("//"):
+        if upstream_path == "":
+            return public_base + location
+        if (rest := within(location, upstream_path)) is not None:
+            return public_base + rest
+    return location
+
+
+class UpstreamStreamingResponse(StreamingResponse):
+    """Streams an upstream body and always releases the upstream connection.
+
+    ``StreamingResponse`` skips its background task when the client
+    disconnects mid-stream, so closing the upstream response there would leak
+    pooled connections. Closing in ``finally`` covers success, client
+    disconnect and errors alike.
+    """
+
+    def __init__(self, upstream: httpx.Response, headers: list[tuple[str, str]], route_name: str) -> None:
+        super().__init__(self._relay(upstream, route_name), status_code=upstream.status_code)
+        self.raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers]
+        self._upstream = upstream
+
+    @staticmethod
+    async def _relay(upstream: httpx.Response, route_name: str) -> AsyncIterator[bytes]:
+        try:
+            # aiter_raw: bytes exactly as received (still gzip-encoded if the
+            # upstream compressed them), matching the relayed Content-Encoding
+            # and Content-Length headers.
+            async for chunk in upstream.aiter_raw():
+                yield chunk
+        except httpx.TransportError:
+            # Status and headers are already sent, so the only honest signal
+            # left is to abort the connection; the client sees a truncated body.
+            logger.warning("Upstream '%s' failed mid-response; aborting", route_name)
+            raise
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._upstream.aclose()
+
+
+class ReverseProxy:
+    def __init__(self, client: httpx.AsyncClient, settings: GatewaySettings) -> None:
+        self._client = client
+        self._default_timeout = settings.upstream_timeout_seconds
+        self._connect_timeout = settings.upstream_connect_timeout_seconds
+
+    def _timeout_for(self, match: RouteMatch) -> httpx.Timeout:
+        total = match.route.timeout_seconds or self._default_timeout
+        connect = min(self._connect_timeout, total)
+        # read/write apply per network operation (e.g. per chunk), not to the
+        # whole exchange. A hard end-to-end deadline arrives with Brick 8.
+        return httpx.Timeout(total, connect=connect, pool=connect)
+
+    async def forward(self, request: Request, match: RouteMatch) -> Response:
+        route = match.route
+        query = request.scope.get("query_string", b"")
+        url = match.upstream_url + (f"?{query.decode('latin-1')}" if query else "")
+
+        # The request body is buffered (not streamed) so it has a known length
+        # and can be re-sent by the retry policies of Brick 6. Request-size
+        # limits that bound this buffer arrive in Brick 19.
+        body = await request.body()
+
+        upstream_request = self._client.build_request(
+            request.method,
+            url,
+            headers=build_upstream_headers(request, match),
+            content=body,
+            timeout=self._timeout_for(match),
+        )
+
+        try:
+            upstream = await self._client.send(upstream_request, stream=True)
+        except httpx.PoolTimeout:
+            logger.warning("Connection pool exhausted for '%s' (%s %s)", route.name, request.method, route.prefix)
+            return error_response(
+                status.HTTP_503_SERVICE_UNAVAILABLE, f"Gateway is at capacity for service '{route.name}'"
+            )
+        except httpx.TimeoutException as exc:
+            logger.warning("Upstream '%s' timed out (%s)", route.name, type(exc).__name__)
+            return error_response(status.HTTP_504_GATEWAY_TIMEOUT, f"Service '{route.name}' did not respond in time")
+        except httpx.ConnectError:
+            logger.warning("Upstream '%s' is unreachable at %s", route.name, route.upstream_url)
+            return error_response(status.HTTP_502_BAD_GATEWAY, f"Service '{route.name}' is unavailable")
+        except httpx.TransportError as exc:
+            logger.warning("Upstream '%s' transport error (%s)", route.name, type(exc).__name__)
+            return error_response(status.HTTP_502_BAD_GATEWAY, f"Service '{route.name}' returned an invalid response")
+
+        response_headers = _end_to_end(list(upstream.headers.multi_items()))
+        gateway_base = str(request.base_url)
+        response_headers = [
+            (k, rewrite_location(v, match, gateway_base) if k.lower() == "location" else v)
+            for k, v in response_headers
+        ]
+        return UpstreamStreamingResponse(upstream, response_headers, route.name)
+
+
+def create_upstream_client(
+    settings: GatewaySettings, transport: httpx.AsyncBaseTransport | None = None
+) -> httpx.AsyncClient:
+    """One shared client per gateway process, so connections are pooled and reused.
+
+    Creating a client per request would pay a TCP (and TLS) handshake on every
+    call and could exhaust ephemeral ports under load.
+    """
+    return httpx.AsyncClient(
+        transport=transport,
+        limits=httpx.Limits(
+            max_connections=settings.upstream_max_connections,
+            max_keepalive_connections=settings.upstream_max_keepalive_connections,
+        ),
+        timeout=settings.upstream_timeout_seconds,
+        follow_redirects=False,  # redirects are the client's business; relay them
+        trust_env=False,  # ignore HTTP(S)_PROXY env vars: upstreams are internal
+    )

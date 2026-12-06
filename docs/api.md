@@ -36,6 +36,45 @@ All error responses use this envelope:
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/` | Gateway name, version and environment |
+| any | `/api/users/...` | Proxied to the User Service (`/users/...`) |
+| any | `/api/products/...` | Proxied to the Product Service (`/products/...`) |
+| any | `/api/notifications/...` | Proxied to the Notification Service (`/notifications/...`) |
+
+Proxied requests get exactly the service's responses (status, headers, body), documented in the service sections below. For example, `POST /api/users` through the gateway behaves exactly like `POST /users` on the User Service.
+
+### Errors produced by the gateway itself
+
+| Status | When |
+|---|---|
+| `400` | The path contains `.`/`..` segments, a backslash or a NUL byte (including percent-encoded forms) |
+| `404` | No registered prefix matches the path |
+| `502` | The service is unreachable or returned a malformed response |
+| `503` | The gateway's upstream connection pool is exhausted, or the gateway is still starting |
+| `504` | The service didn't respond within the route's timeout |
+
+### Headers added to upstream requests
+
+`X-Forwarded-For` (client address appended to any existing chain), `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Prefix` (the matched prefix, for example `/api/users`).
+
+### Admin: service registry
+
+> **Unauthenticated until Brick 3.** Anyone who can reach these endpoints can redirect traffic. Keep the gateway bound to a trusted interface.
+
+| Method | Path | Success | Errors |
+|---|---|---|---|
+| `GET` | `/admin/services` | `200` list, sorted by prefix | |
+| `GET` | `/admin/services/{name}` | `200` | `404` |
+| `POST` | `/admin/services` | `201` | `409` name or prefix already registered, `422` invalid route |
+| `PUT` | `/admin/services/{name}` | `200` (creates or replaces) | `409` prefix owned by another service, `422` invalid route or name mismatch |
+| `DELETE` | `/admin/services/{name}` | `204` | `404` |
+
+Route body:
+
+```json
+{"name": "reports", "prefix": "/api/reports", "upstream_url": "http://10.0.0.9:9000/v1", "timeout_seconds": 30}
+```
+
+Changes take effect for the next request. A request already in flight finishes against the route it started with. Registrations are in memory: they're lost on restart and not shared between gateway instances (persistence comes in Brick 7).
 
 ## User Service (`:8001`)
 

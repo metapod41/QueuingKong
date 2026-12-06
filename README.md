@@ -9,7 +9,7 @@ QueuingKong combines two systems:
 
 The core gateway and queue logic (routing, rate limiting, load balancing, circuit breaking, queueing, scheduling, worker coordination) is implemented in this repository rather than delegated to existing frameworks. FastAPI, Redis, PostgreSQL, Docker and Prometheus are used as supporting infrastructure.
 
-> **Status:** Brick 1 of 20 (project foundation). The gateway and three backend services run independently with health endpoints. The gateway does not forward requests yet; that is Brick 2. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
+> **Status:** Brick 2 of 20 (reverse proxy and routing). Clients reach all three backend services through the gateway, which routes by path prefix over a pooled async HTTP client and supports runtime service registration. Authentication arrives in Brick 3. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
 
 ## Architecture (current)
 
@@ -23,10 +23,12 @@ flowchart LR
         NS["Notification Service<br/>:8003"]
     end
     Client --> GW
-    Client -. "direct (until Brick 2)" .-> US & PS & NS
+    GW -->|"/api/users/*"| US
+    GW -->|"/api/products/*"| PS
+    GW -->|"/api/notifications/*"| NS
 ```
 
-Each application is a separate FastAPI process with its own port and configuration. They share plumbing (settings, logging, error handling, health checks) through the `core` package. See [docs/architecture.md](docs/architecture.md).
+Each application is a separate FastAPI process with its own port and configuration. The gateway owns `/`, `/health` and `/admin/services`, and forwards everything under a registered prefix to the matching service. They share plumbing (settings, logging, error handling, health checks) through the `core` package. See [docs/architecture.md](docs/architecture.md).
 
 ## Requirements
 
@@ -62,11 +64,13 @@ python -m services.notification_service.main # http://127.0.0.1:8003
 
 Run commands from the project root so the packages are importable.
 
-Check that they are up:
+Check that they are up, then use the services through the gateway:
 
 ```bash
 curl http://127.0.0.1:8000/health
-curl http://127.0.0.1:8001/health/ready
+curl http://127.0.0.1:8000/api/users
+curl -X POST http://127.0.0.1:8000/api/products      -H "Content-Type: application/json" -d '{"name": "Desk", "price": "199.00", "stock": 3}'
+curl http://127.0.0.1:8000/admin/services          # registered routes
 ```
 
 Interactive API docs are at `/docs` on each application (disabled when `*_ENVIRONMENT=production`).
@@ -90,11 +94,15 @@ QueuingKong/
 │   ├── app_factory.py       #   create_app(): builds a configured FastAPI app
 │   └── server.py            #   run_server(): starts Uvicorn from settings
 ├── gateway/                 # API gateway (port 8000)
+│   └── routing/             #   Service registry, proxy route, reverse proxy, admin API
 ├── services/
 │   ├── user_service/        # Users (port 8001)
 │   ├── product_service/     # Product catalogue (port 8002)
 │   └── notification_service/# Notifications (port 8003)
-├── scripts/run_all.py       # Dev launcher for all applications
+├── scripts/
+│   ├── run_all.py           # Dev launcher for all applications
+│   └── build_notes.py       # Renders notes/src/*.md to PDF
+├── notes/                   # Per-brick interview notes (PDF + Markdown source)
 ├── tests/
 ├── docs/                    # Architecture, configuration and API docs
 ├── requirements.txt         # Pinned runtime dependencies
@@ -107,12 +115,13 @@ QueuingKong/
 - [Configuration](docs/configuration.md)
 - [API reference](docs/api.md)
 - [Changelog](CHANGELOG.md)
+- [Interview notes](notes/README.md): one PDF per brick with concepts, design trade-offs and Q&A
 
 ## Roadmap
 
 | Phase | Bricks |
 |---|---|
-| 1. Backend foundation & gateway | ✅ 1 Foundation · 2 Reverse proxy · 3 Auth · 4 Rate limiting · 5 Load balancing |
+| 1. Backend foundation & gateway | ✅ 1 Foundation · ✅ 2 Reverse proxy · 3 Auth · 4 Rate limiting · 5 Load balancing |
 | 2. Reliability | 6 Circuit breaker · 7 PostgreSQL · 8 Concurrency · 9 Analytics & logging |
 | 3. Job queue & workers | 10 Message queue · 11 Queue engine · 12 Workers · 13 Retries & DLQ · 14 Scheduling · 15 Reliability |
 | 4. Production | 16 Docker · 17 Monitoring · 18 Testing & performance · 19 Security · 20 Deployment |

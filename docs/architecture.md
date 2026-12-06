@@ -2,7 +2,7 @@
 
 This document describes QueuingKong as it currently exists. It is updated as each brick lands.
 
-## Current state (Brick 1)
+## Foundation (Brick 1)
 
 ```mermaid
 flowchart TB
@@ -105,11 +105,121 @@ Every non-2xx response from every application has the same body:
 
 A uniform contract will let the gateway (Brick 2+) treat errors from any service the same way, and pass them through unchanged.
 
+## Reverse proxy and routing (Brick 2)
+
+Clients now talk only to the gateway. It decides which service owns a request's path and forwards the request over a pooled async HTTP client.
+
+```mermaid
+flowchart LR
+    C([Client]) -->|"GET /api/users/7"| GW
+    subgraph GW["Gateway :8000"]
+        direction TB
+        R["Starlette router<br/>(gateway routes first)"] --> PR["ProxyRoute.matches()<br/>asks the registry"]
+        PR --> REG[("ServiceRegistry<br/>longest-prefix match")]
+        PR --> RP["ReverseProxy.forward()<br/>headers, timeout, errors"]
+        RP --> POOL["httpx.AsyncClient<br/>connection pool"]
+        ADM["/admin/services"] --> REG
+    end
+    POOL -->|"GET /users/7"| US["User Service :8001"]
+    POOL --> PS["Product Service :8002"]
+    POOL --> NS["Notification Service :8003"]
+```
+
+### Components
+
+| Module | Responsibility |
+|---|---|
+| `gateway/routing/models.py` | `ServiceRoute`: one validated, immutable route definition, used by both the startup config and the admin API |
+| `gateway/routing/registry.py` | `ServiceRegistry`: register, replace, deregister, and `resolve(path)` with longest-prefix matching on whole segments |
+| `gateway/routing/route.py` | `ProxyRoute`: a custom Starlette route that claims a request only when the registry owns its path; rejects path-traversal attempts |
+| `gateway/routing/proxy.py` | `ReverseProxy`: builds the upstream request, streams the response back, maps transport failures to 502, 503 and 504 |
+| `gateway/routing/admin.py` | `/admin/services` CRUD API for runtime registration |
+| `gateway/main.py` | Wiring: registry from settings, shared HTTP client opened and closed in the lifespan, proxy route appended last |
+
+### Routing rule
+
+The matched prefix is **replaced** by the upstream URL's path, and the rest of the path and the raw query string are appended unchanged:
+
+| Request | Route | Forwarded to |
+|---|---|---|
+| `GET /api/users/7?x=1` | `/api/users` -> `http://127.0.0.1:8001/users` | `GET http://127.0.0.1:8001/users/7?x=1` |
+| `GET /api/users` | same | `GET http://127.0.0.1:8001/users` |
+| `GET /api/usersx` | none (prefixes match whole segments) | gateway 404 |
+
+When prefixes are nested (`/api/users` and `/api/users/admin`), the longest one wins, whatever the registration order.
+
+### Request flow
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant R as Router
+    participant P as ProxyRoute
+    participant X as ReverseProxy
+    participant U as Upstream
+
+    C->>R: GET /api/users/7
+    R->>R: gateway routes (/, /health, /admin) - no match
+    R->>P: matches(scope)?
+    P->>P: registry.resolve(raw path) -> RouteMatch
+    P-->>R: FULL (+ match in scope)
+    R->>P: handle()
+    P->>P: reject dot segments / backslash / NUL -> 400
+    P->>X: forward(request, match)
+    X->>X: strip hop-by-hop, set Host + X-Forwarded-*, pick timeout
+    X->>U: GET /users/7 (pooled connection)
+    alt connect refused
+        X-->>C: 502 envelope
+    else timeout
+        X-->>C: 504 envelope
+    else pool exhausted
+        X-->>C: 503 envelope
+    else response
+        U-->>X: status + headers
+        X->>X: strip hop-by-hop, rewrite Location
+        X-->>C: status + headers, body streamed chunk by chunk
+    end
+```
+
+### Why a custom route rather than a catch-all endpoint
+
+A `/{path:path}` catch-all would also match `DELETE /health`, turning the correct 405 into a proxy 404, and it would pull every unknown path into the proxy. `ProxyRoute.matches()` returns `Match.FULL` only for registered prefixes. Everything else falls through to Starlette's normal 404/405 handling. The match result is stored in the request scope, so `handle()` doesn't resolve it again; the registry could change between the two calls.
+
+### Header handling
+
+| Direction | Removed | Set by the gateway |
+|---|---|---|
+| Client to upstream | hop-by-hop headers (`Connection`, `Keep-Alive`, `TE`, `Upgrade`, `Proxy-*`, `Transfer-Encoding`, `Trailer`, plus anything named in `Connection`), `Host`, `Content-Length`, client-supplied `X-Forwarded-Host/Proto/Prefix` | `Host` (upstream), `X-Forwarded-For` (appended), `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Prefix` |
+| Upstream to client | hop-by-hop headers | `Location` rewritten when it points inside the route's upstream space |
+
+Repeated headers such as multiple `Set-Cookie` lines are preserved.
+
+### Bodies
+
+- **Request bodies are buffered.** They have a known length and can be replayed by Brick 6's retries. Bounding the buffer's size is Brick 19's job.
+- **Response bodies are streamed** with `aiter_raw()`, unmodified (a gzip body stays gzip). The upstream connection is released in a `finally` block, so it's returned to the pool even when the client disconnects mid-download.
+- **An upstream failure after the headers have been sent can't become a 502.** The gateway aborts the connection, so the client sees a truncated response instead of a falsely complete one.
+
+### Failure mapping
+
+| Upstream failure | Gateway response |
+|---|---|
+| Connection refused or DNS failure | 502 `Service '<name>' is unavailable` |
+| Malformed response or connection reset | 502 `Service '<name>' returned an invalid response` |
+| Connect, read or write timeout | 504 `Service '<name>' did not respond in time` |
+| Local connection pool exhausted | 503 `Gateway is at capacity for service '<name>'` |
+| Upstream 4xx/5xx | Passed through unchanged |
+
+Error messages name the service but never its internal address.
+
+### State and concurrency
+
+The registry is in-memory and per process; each gateway instance has its own copy. Routes are immutable, and registry methods never `await`, so a lookup is atomic, and an in-flight request keeps the route it resolved even if that route is replaced. Sharing the registry between instances needs persistent storage (Brick 7).
+
 ## Planned evolution
 
 | Brick | Architectural change |
 |---|---|
-| 2 | Gateway gains a service registry and an async reverse proxy, so clients stop talking to services directly |
 | 3–6 | Auth, rate limiting, load balancing and circuit breaking added to the gateway's request pipeline |
 | 7 | Repositories move to PostgreSQL |
 | 10–15 | A job queue package and worker processes are added alongside the gateway |

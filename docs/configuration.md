@@ -34,6 +34,39 @@ Prefix each name below, e.g. `GATEWAY_PORT`.
 | `RELOAD` | bool | `false` | Auto-restart on code changes. Development only. |
 | `SERVICE_NAME` | string | per application | Name shown in logs and health responses. |
 
+## Gateway settings
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `GATEWAY_SERVICES` | JSON list of routes | the three built-in services (below) | Routes registered at startup. Each route has `name`, `prefix`, `upstream_url` and an optional `timeout_seconds`. Invalid JSON or an invalid route stops startup. |
+| `GATEWAY_UPSTREAM_TIMEOUT_SECONDS` | float, 0-300 | `10` | Default read/write timeout for upstream calls. Per network operation, not a total deadline. |
+| `GATEWAY_UPSTREAM_CONNECT_TIMEOUT_SECONDS` | float, 0-60 | `3` | TCP connect timeout, and how long to wait for a free pooled connection. Capped at the route's timeout. |
+| `GATEWAY_UPSTREAM_MAX_CONNECTIONS` | int | `100` | Maximum concurrent upstream connections across all services. When it's exhausted, requests wait up to the connect timeout and then get 503. |
+| `GATEWAY_UPSTREAM_MAX_KEEPALIVE_CONNECTIONS` | int | `20` | Idle connections kept open for reuse. Must be <= `MAX_CONNECTIONS`. |
+
+Default routes:
+
+| Name | Prefix | Upstream |
+|---|---|---|
+| `user-service` | `/api/users` | `http://127.0.0.1:8001/users` |
+| `product-service` | `/api/products` | `http://127.0.0.1:8002/products` |
+| `notification-service` | `/api/notifications` | `http://127.0.0.1:8003/notifications` |
+
+Route validation rules:
+
+- `name`: lowercase letters, digits and `-`, 1-64 characters.
+- `prefix`: `/segment[/segment...]` using letters, digits and `._~-`. No trailing slash (one is stripped), no `.` or `..` segments. It may not start with a gateway-owned segment: `admin`, `health`, `docs`, `redoc`, `openapi.json`.
+- `upstream_url`: `http` or `https` with a host. No credentials, query string or fragment. A trailing slash is stripped.
+- `timeout_seconds`: optional, greater than 0 and at most 300. It overrides the default read/write timeout for this route.
+
+Example, pointing the users route at another host with a longer timeout:
+
+```bash
+GATEWAY_SERVICES='[{"name":"user-service","prefix":"/api/users","upstream_url":"http://users.internal:8001/users","timeout_seconds":30}]'
+```
+
+Setting `GATEWAY_SERVICES` **replaces** the default list. Include every route you want.
+
 ## Service-specific settings
 
 | Variable | Default | Description |

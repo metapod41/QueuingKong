@@ -14,6 +14,6 @@ def test_root_identifies_the_gateway(gateway_client: TestClient) -> None:
     }
 
 
-def test_gateway_does_not_forward_yet(gateway_client: TestClient) -> None:
-    """Routing arrives in Brick 2; until then service paths are unknown."""
+def test_unrouted_paths_are_not_forwarded(gateway_client: TestClient) -> None:
+    """Only registered prefixes are proxied; services' own paths are not exposed."""
     assert gateway_client.get("/users").status_code == 404

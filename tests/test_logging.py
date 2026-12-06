@@ -36,3 +36,17 @@ def test_output_contains_service_name_and_message() -> None:
     assert "uvicorn.error" in output
     assert "server started" in output
     assert "below threshold" not in output
+
+
+def test_http_client_request_urls_are_not_logged() -> None:
+    """httpx logs full URLs (with query strings that may hold secrets) at INFO."""
+    config = build_logging_config("gateway", "DEBUG")
+    stream = io.StringIO()
+    config["handlers"]["console"]["stream"] = stream
+    logging.config.dictConfig(config)
+
+    logging.getLogger("httpx").info("HTTP Request: GET http://upstream/x?api_key=SECRET")
+    logging.getLogger("httpx").warning("httpx warning still visible")
+
+    assert "SECRET" not in stream.getvalue()
+    assert "httpx warning still visible" in stream.getvalue()
