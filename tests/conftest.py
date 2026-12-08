@@ -8,6 +8,7 @@ never share in-memory state with each other.
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 
+import fakeredis
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -57,8 +58,25 @@ def login(client: TestClient, username: str, password: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
-def build_test_gateway(transport: httpx.AsyncBaseTransport | None = None, **overrides) -> FastAPI:
-    return build_gateway(gateway_settings(**overrides), upstream_transport=transport, password_hasher=FAST_HASHER)
+def fake_redis() -> fakeredis.FakeAsyncRedis:
+    """An isolated in-process Redis (Lua scripting included) for one test."""
+    return fakeredis.FakeAsyncRedis(server=fakeredis.FakeServer())
+
+
+def build_test_gateway(
+    transport: httpx.AsyncBaseTransport | None = None,
+    *,
+    redis_client=None,
+    clock=None,
+    **overrides,
+) -> FastAPI:
+    return build_gateway(
+        gateway_settings(**overrides),
+        upstream_transport=transport,
+        password_hasher=FAST_HASHER,
+        redis_client=redis_client or fake_redis(),
+        clock=clock,
+    )
 
 
 @pytest.fixture

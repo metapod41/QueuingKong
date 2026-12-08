@@ -49,6 +49,7 @@ Proxied requests get exactly the service's responses (status, headers, body), do
 | `400` | The path contains `.`/`..` segments, a backslash or a NUL byte (including percent-encoded forms) |
 | `401` | No credentials on a private route, or invalid, expired or revoked credentials. Includes `WWW-Authenticate: Bearer ...` |
 | `403` | Authenticated, but missing a role the route requires |
+| `429` | Rate limit exceeded. Includes `Retry-After` |
 | `404` | No registered prefix matches the path |
 | `502` | The service is unreachable or returned a malformed response |
 | `503` | The gateway's upstream connection pool is exhausted, or the gateway is still starting |
@@ -59,6 +60,30 @@ Proxied requests get exactly the service's responses (status, headers, body), do
 `X-Forwarded-For` (client address appended to any existing chain), `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Prefix` (the matched prefix, for example `/api/users`).
 
 For authenticated callers: `X-User-Id` (UUID), `X-User-Name`, `X-User-Roles` (comma-separated, including implied roles, for example `admin,user`), `X-Auth-Method` (`jwt` or `api_key`). Client-supplied copies of these headers are always removed. `Authorization` and `X-API-Key` aren't forwarded.
+
+### Rate limits
+
+Every proxied request and every authenticated gateway endpoint counts against the caller's budget: per API key, else per user, else per client IP. Responses carry:
+
+| Header | Meaning |
+|---|---|
+| `X-RateLimit-Limit` | Requests allowed per period |
+| `X-RateLimit-Remaining` | Requests left right now |
+| `X-RateLimit-Reset` | Seconds until the full budget is restored |
+| `Retry-After` | On `429` only: seconds to wait before retrying |
+
+```json
+HTTP/1.1 429 Too Many Requests
+Retry-After: 59
+X-RateLimit-Limit: 600
+X-RateLimit-Remaining: 0
+
+{"error": {"status_code": 429, "message": "Rate limit exceeded. Try again in 59 seconds.", "details": null}}
+```
+
+`POST /auth/token` is limited per IP and per account; once an account's limit is hit, even the correct password gets `429` until the window passes. `POST /auth/register` is limited per IP. `/health` is never limited.
+
+If Redis is unavailable and the gateway is configured to fail closed, requests get `503` with `Retry-After: 5`.
 
 ### Authentication
 

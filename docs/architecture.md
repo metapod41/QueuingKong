@@ -321,11 +321,79 @@ Default: `/api/products` has `write_roles: [admin]`; the other routes require au
 | `/admin/users`, `/admin/services` | `admin` |
 | `/api/...` | Per route policy |
 
+## Distributed rate limiting (Brick 4)
+
+Every gateway instance enforces the same limits, because the counters live in a shared Redis and every check is a single atomic Lua script.
+
+```mermaid
+flowchart LR
+    C1([Client]) --> G1["Gateway A"]
+    C2([Client]) --> G2["Gateway B"]
+    G1 -->|"EVALSHA (atomic)"| R[("Redis<br/>qk:rl:* keys with TTL")]
+    G2 -->|"EVALSHA (atomic)"| R
+    G1 --> S["Services"]
+    G2 --> S
+```
+
+### Components
+
+| Module | Responsibility |
+|---|---|
+| `core/redis.py` | Pooled async Redis client with short timeouts; password-safe URL description; ping |
+| `gateway/rate_limiting/rates.py` | `Rate` parsed from `"600/minute"`, `"5/m"`, `"100/15m"` |
+| `gateway/rate_limiting/algorithms.py` | Fixed window, sliding window and token bucket as Lua scripts; `RateLimitResult` |
+| `gateway/rate_limiting/identity.py` | Client IP behind trusted proxies, IPv6 /64 grouping, identity tiers, hashed account keys |
+| `gateway/rate_limiting/service.py` | Policies, fail-open/closed, `X-RateLimit-*` headers, 429/503 handlers |
+| `gateway/rate_limiting/dependencies.py` | `enforce_rate_limit` for the gateway's own endpoints |
+
+### Where limits apply
+
+| Request | Limited by | Order |
+|---|---|---|
+| Proxied `/api/...` | Caller tier: API key, else user, else client IP | After authentication, before authorization |
+| `/auth/me`, `/auth/api-keys`, `/admin/*` | Same caller tier, same budget | FastAPI dependency |
+| `POST /auth/token` | Per IP **and** per account (hashed username) | Before the password hash |
+| `POST /auth/register` | Per IP | Before hashing |
+| `/`, `/health`, `/docs` | Never limited | Probes and load balancers poll these |
+
+Limiting *after* authentication means the limit follows the identity rather than the IP (many users behind one NAT don't starve each other). Limiting *before* authorization means repeated forbidden attempts still use up quota. Login limits come *before* the deliberately slow password hash, so a brute-force attempt costs the attacker a 429 and the gateway almost nothing.
+
+### Algorithms
+
+| Algorithm | Redis type | Memory per client | Behaviour |
+|---|---|---|---|
+| `fixed_window` | string counter with TTL | O(1) | Simple; allows up to 2x the limit across a window boundary |
+| `sliding_window` (default) | sorted set of timestamps | O(limit) | Exact: never more than `limit` in any rolling window |
+| `token_bucket` | hash `{tokens, ts}` | O(1) | Bursts up to `limit`, then refills at `limit/period` |
+
+Implementation rules shared by all three:
+
+- **Atomic:** read, decide and write happen in one Lua script; scripts are cached server-side and called with `EVALSHA`.
+- **One clock:** scripts use Redis `TIME`, so instances with drifting clocks still agree. Tests inject a clock instead.
+- **Bounded memory:** every key gets a TTL, so idle clients cost nothing after their window passes.
+- **Denied requests don't consume quota.** A client that keeps retrying at the limit isn't pushed further back.
+- **Integer replies:** Redis truncates Lua numbers to integers, so the token bucket stores fractional tokens as strings and replies in whole milliseconds.
+
+Keys: `qk:rl:<algorithm>:<scope>:<identifier>`, for example `qk:rl:sliding_window:user:user:<uuid>`. The algorithm is part of the key, so switching algorithms never misreads another algorithm's data structure.
+
+### Client IP behind proxies
+
+`X-Forwarded-For` is honoured only `GATEWAY_TRUSTED_PROXY_HOPS` entries deep, counted from the right. Entries further left can be spoofed by the client. IPv6 clients are grouped by /64, because a single subscriber typically controls a whole /64.
+
+### Redis failures
+
+| `GATEWAY_RATE_LIMIT_FAIL_OPEN` | Redis down | Readiness |
+|---|---|---|
+| `true` (default) | Requests allowed without limits; one warning per 30 s | Redis not checked; the gateway stays in rotation |
+| `false` | 503 with `Retry-After: 5` | `/health/ready` checks Redis and returns 503 |
+
+Measured with a hung (paused) Redis: requests still succeed under fail-open, but each one waits for the Redis socket timeout (about 0.5 s instead of about 15 ms). Skipping a known-dead Redis for a cooldown period is a circuit breaker, which arrives in Brick 6.
+
 ## Planned evolution
 
 | Brick | Architectural change |
 |---|---|
-| 4–6 | Rate limiting, load balancing and circuit breaking added to the gateway's request pipeline |
+| 5–6 | Load balancing and circuit breaking added to the gateway's request pipeline |
 | 7 | Repositories move to PostgreSQL |
 | 10–15 | A job queue package and worker processes are added alongside the gateway |
 

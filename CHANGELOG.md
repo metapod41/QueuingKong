@@ -5,6 +5,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+Brick 4: Redis and distributed rate limiting.
+
+### Added
+- `core/redis.py`: pooled async Redis client with short timeouts, opened and closed in the lifespan. Its URL is never logged with a password.
+- `gateway/rate_limiting/` package:
+  - Fixed window, sliding window (default) and token bucket algorithms as atomic Lua scripts, using Redis server time, with a TTL on every key and integer-only replies.
+  - Identity tiers: per API key, per user, per client IP for anonymous callers. Client IP resolution honours a configured number of trusted proxy hops; IPv6 is grouped by /64.
+  - Brute-force protection: login limited per IP and per (hashed) account, checked before the password hash; registration limited per IP.
+  - `X-RateLimit-Limit/Remaining/Reset` headers on limited responses; `429` with `Retry-After` and the standard error envelope.
+  - Fail-open (default) or fail-closed when Redis is unavailable. Fail-closed adds Redis to `/health/ready` and answers 503. Outage warnings are logged at most every 30 s.
+- Settings: `GATEWAY_REDIS_*`, `GATEWAY_RATE_LIMIT_*`, `GATEWAY_TRUSTED_PROXY_HOPS`. Rates are written like `600/minute` or `100/15m`.
+- About 125 tests, including every algorithm against fakeredis and a real Redis (`-m redis`), 50 concurrent hits admitting exactly the limit, two gateway instances sharing one budget, spoofed `X-Forwarded-For`, and Redis outages in both fail modes.
+
+### Fixed
+- Rate settings couldn't be read from environment variables: pydantic-settings tried to JSON-decode `"600/minute"`. Marked them `NoDecode`, and added tests that set rates through the environment and `.env`.
+
 ## [0.3.0] - 2026-12-06
 
 Brick 3: authentication and authorization.

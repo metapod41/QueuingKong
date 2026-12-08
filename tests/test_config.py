@@ -170,3 +170,23 @@ def test_env_example_is_a_valid_configuration() -> None:
     settings = GatewaySettings(_env_file=PROJECT_ROOT / ".env.example")
     assert settings.jwt_secret_key is None  # blank value means "unset", not ""
     assert settings.bootstrap_admin_username is None
+
+
+def test_rate_limits_can_be_set_from_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Operators set rates as strings in env vars or .env, not as constructor arguments."""
+    from gateway.rate_limiting.rates import Rate
+
+    monkeypatch.setenv("GATEWAY_RATE_LIMIT_USER", "8/minute")
+    env_file = tmp_path / ".env"
+    env_file.write_text("GATEWAY_RATE_LIMIT_LOGIN_ACCOUNT=3/15m\n", encoding="utf-8")
+
+    settings = GatewaySettings(_env_file=env_file)
+
+    assert settings.rate_limit_user == Rate(8, 60)
+    assert settings.rate_limit_login_account == Rate(3, 900)
+
+
+def test_invalid_rate_in_environment_fails_fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GATEWAY_RATE_LIMIT_USER", "lots/minute")
+    with pytest.raises(ValidationError, match="invalid rate"):
+        GatewaySettings(_env_file=None)

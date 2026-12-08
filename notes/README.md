@@ -7,6 +7,7 @@ One PDF per brick, covering the concepts it introduced, its architecture decisio
 | 1. Project foundation | [brick-01-project-foundation.pdf](brick-01-project-foundation.pdf) |
 | 2. Reverse proxy and routing | [brick-02-reverse-proxy-routing.pdf](brick-02-reverse-proxy-routing.pdf) |
 | 3. Authentication and authorization | [brick-03-authentication-authorization.pdf](brick-03-authentication-authorization.pdf) |
+| 4. Redis and distributed rate limiting | [brick-04-redis-rate-limiting.pdf](brick-04-redis-rate-limiting.pdf) |
 
 ## Editing
 

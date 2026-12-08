@@ -5,15 +5,18 @@ Run with ``python -m gateway.main`` or ``uvicorn gateway.main:app``.
 
 import logging
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from functools import partial
 
 import httpx
 from fastapi import FastAPI
 from pwdlib.hashers.argon2 import Argon2Hasher
+from redis.asyncio import Redis
 
 from core.app_factory import create_app
+from core.redis import create_redis_client, describe_redis_url, redis_is_available
 from core.server import run_server
 from gateway.auth.admin_users import router as admin_users_router
 from gateway.auth.errors import register_auth_exception_handlers
@@ -23,6 +26,8 @@ from gateway.auth.routes import router as auth_router
 from gateway.auth.service import AuthService
 from gateway.auth.tokens import TokenService
 from gateway.config import GatewaySettings, get_settings
+from gateway.rate_limiting.algorithms import create_limiter
+from gateway.rate_limiting.service import RateLimitService, register_rate_limit_handlers
 from gateway.routes import router
 from gateway.routing.admin import router as admin_router
 from gateway.routing.proxy import ReverseProxy, create_upstream_client
@@ -58,23 +63,58 @@ def build_auth_service(settings: GatewaySettings, password_hasher: Argon2Hasher 
     )
 
 
+def build_rate_limits(
+    settings: GatewaySettings, redis: Redis, clock: Callable[[], float] | None = None
+) -> RateLimitService:
+    return RateLimitService(
+        create_limiter(settings.rate_limit_algorithm, redis, clock),
+        key_prefix=settings.rate_limit_key_prefix,
+        anonymous=settings.rate_limit_anonymous,
+        user=settings.rate_limit_user,
+        api_key=settings.rate_limit_api_key,
+        login_ip=settings.rate_limit_login_ip,
+        login_account=settings.rate_limit_login_account,
+        register_ip=settings.rate_limit_register_ip,
+        fail_open=settings.rate_limit_fail_open,
+        enabled=settings.rate_limit_enabled,
+    )
+
+
 def build_app(
     settings: GatewaySettings | None = None,
     *,
     upstream_transport: httpx.AsyncBaseTransport | None = None,
     password_hasher: Argon2Hasher | None = None,
+    redis_client: Redis | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Build the gateway.
 
-    ``upstream_transport`` lets tests route upstream traffic to in-process
-    apps or mocks; ``password_hasher`` lets them use cheap Argon2 parameters.
+    Test hooks: ``upstream_transport`` routes upstream traffic to in-process
+    apps or mocks; ``password_hasher`` allows cheap Argon2 parameters;
+    ``redis_client`` and ``clock`` allow a fake Redis and controllable time.
     """
     settings = settings or get_settings()
     registry = ServiceRegistry(settings.services)
     auth = build_auth_service(settings, password_hasher)
+    owns_redis = redis_client is None
+    redis = redis_client or create_redis_client(
+        settings.redis_url,
+        socket_timeout=settings.redis_socket_timeout_seconds,
+        connect_timeout=settings.redis_connect_timeout_seconds,
+        max_connections=settings.redis_max_connections,
+    )
+    rate_limits = build_rate_limits(settings, redis, clock)
 
     @asynccontextmanager
     async def resources(app: FastAPI) -> AsyncIterator[None]:
+        if settings.rate_limit_enabled:
+            where = describe_redis_url(settings.redis_url) if owns_redis else "injected client"
+            if await redis_is_available(redis):
+                logger.info("Rate limiting with %s via Redis at %s", settings.rate_limit_algorithm, where)
+            else:
+                outcome = "requests will be allowed" if settings.rate_limit_fail_open else "requests will get 503"
+                logger.warning("Redis at %s is unreachable; until it recovers %s", where, outcome)
         if settings.bootstrap_admin_username and settings.bootstrap_admin_password:
             await auth.ensure_bootstrap_admin(
                 settings.bootstrap_admin_username, settings.bootstrap_admin_password.get_secret_value()
@@ -88,17 +128,31 @@ def build_app(
                 yield
             finally:
                 app.state.proxy = None
+                if owns_redis:
+                    await redis.aclose()
 
+    # Redis is a hard dependency only when the limiter fails closed. When it
+    # fails open, a Redis outage degrades rate limiting but the gateway still
+    # serves traffic, so it must not be taken out of rotation.
+    readiness = (
+        {"redis": partial(redis_is_available, redis)}
+        if settings.rate_limit_enabled and not settings.rate_limit_fail_open
+        else None
+    )
     app = create_app(
         settings,
         title="QueuingKong API Gateway",
         description="Central entry point for QueuingKong backend services.",
         routers=[router, auth_router, admin_users_router, admin_router],
+        readiness_checks=readiness,
         resources=resources,
     )
     register_auth_exception_handlers(app)
+    register_rate_limit_handlers(app)
     app.state.service_registry = registry
     app.state.auth = auth
+    app.state.redis = redis
+    app.state.rate_limits = rate_limits
     app.state.proxy = None
     # Appended last: the gateway's own endpoints are matched first.
     app.router.routes.append(ProxyRoute(registry))

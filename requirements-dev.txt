@@ -4,6 +4,7 @@
 pytest==9.2.0
 pytest-asyncio==1.5.0
 # FastAPI's TestClient also uses httpx (pinned in requirements.txt).
+fakeredis[lua]==2.41.0  # in-process Redis with Lua scripting, for fast tests
 
 # Interview notes (scripts/build_notes.py)
 reportlab==5.1.3

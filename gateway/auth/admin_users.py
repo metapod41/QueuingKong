@@ -8,11 +8,12 @@ from gateway.auth.dependencies import get_auth_service, require_roles
 from gateway.auth.models import Role
 from gateway.auth.schemas import AdminUserCreate, AdminUserUpdate, UserPublic
 from gateway.auth.service import AuthService
+from gateway.rate_limiting.dependencies import RateLimited
 
 router = APIRouter(
     prefix="/admin/users",
     tags=["admin: users"],
-    dependencies=[Depends(require_roles(Role.ADMIN))],
+    dependencies=[RateLimited, Depends(require_roles(Role.ADMIN))],
 )
 
 Auth = Annotated[AuthService, Depends(get_auth_service)]

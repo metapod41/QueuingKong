@@ -5,4 +5,4 @@ need the same plumbing: settings loading, logging, error handling, health
 endpoints and a server runner. That plumbing lives here so it is written once.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

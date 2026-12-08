@@ -7,6 +7,7 @@ from pydantic_settings import SettingsConfigDict
 from core.config import BaseServiceSettings, Port
 from gateway.auth.models import Role
 from gateway.auth.schemas import PASSWORD_MIN_LENGTH
+from gateway.rate_limiting.rates import RateSetting
 from gateway.routing.models import ServiceRoute
 
 # An HMAC key must be at least as long as the hash output (RFC 7518 section 3.2).
@@ -57,6 +58,29 @@ class GatewaySettings(BaseServiceSettings):
     # Creates the first admin at startup if that username does not exist yet.
     bootstrap_admin_username: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]{3,32}$")
     bootstrap_admin_password: SecretStr | None = None
+
+    # Redis (shared state for every gateway instance)
+    # May embed a password (redis://:secret@host:6379/0); it is never logged.
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    redis_socket_timeout_seconds: float = Field(default=0.5, gt=0, le=10)
+    redis_connect_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
+    redis_max_connections: int = Field(default=50, ge=1, le=10_000)
+
+    # Rate limiting
+    rate_limit_enabled: bool = True
+    rate_limit_algorithm: Literal["fixed_window", "sliding_window", "token_bucket"] = "sliding_window"
+    rate_limit_anonymous: RateSetting = "60/minute"
+    rate_limit_user: RateSetting = "600/minute"
+    rate_limit_api_key: RateSetting = "1200/minute"
+    rate_limit_login_ip: RateSetting = "20/minute"
+    rate_limit_login_account: RateSetting = "5/minute"
+    rate_limit_register_ip: RateSetting = "10/hour"
+    # true: allow traffic when Redis is unreachable; false: reject it with 503.
+    rate_limit_fail_open: bool = True
+    rate_limit_key_prefix: str = Field(default="qk:rl", pattern=r"^[A-Za-z0-9:_-]{1,32}$")
+    # How many reverse proxies we operate in front of the gateway. Client IPs
+    # are read from X-Forwarded-For only that many hops deep; 0 ignores the header.
+    trusted_proxy_hops: int = Field(default=0, ge=0, le=5)
 
     @field_validator("jwt_secret_key", "bootstrap_admin_username", "bootstrap_admin_password", mode="before")
     @classmethod

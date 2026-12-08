@@ -6,3 +6,4 @@ pydantic-settings==2.16.3
 httpx==0.29.0  # gateway -> upstream HTTP client (reverse proxy)
 pyjwt==2.15.1  # JWT access tokens
 pwdlib[argon2]==0.4.2  # Argon2id password hashing (passlib is unmaintained)
+redis==8.2.0  # async Redis client (rate limiting; job queue later)

@@ -9,7 +9,7 @@ QueuingKong combines two systems:
 
 The core gateway and queue logic (routing, rate limiting, load balancing, circuit breaking, queueing, scheduling, worker coordination) is implemented in this repository rather than delegated to existing frameworks. FastAPI, Redis, PostgreSQL, Docker and Prometheus are used as supporting infrastructure.
 
-> **Status:** Brick 3 of 20 (authentication and authorization). Clients reach the three backend services through the gateway, which authenticates them with JWTs or API keys, enforces role-based access per route, and forwards a verified identity to the services. Rate limiting arrives in Brick 4. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
+> **Status:** Brick 4 of 20 (distributed rate limiting). The gateway authenticates callers with JWTs or API keys, enforces role-based access per route, and applies Redis-backed rate limits (sliding window, token bucket or fixed window) shared by every gateway instance, including brute-force protection on login. Load balancing arrives in Brick 5. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
 
 ## Architecture (current)
 
@@ -34,7 +34,7 @@ Each application is a separate FastAPI process with its own port and configurati
 ## Requirements
 
 - Python 3.11 or newer
-- No external infrastructure yet. Redis and PostgreSQL arrive in Bricks 4 and 7.
+- Redis 7+ for rate limiting, e.g. `docker run -d --name qk-redis -p 127.0.0.1:6379:6379 redis:7.4-alpine`. Without Redis the gateway still runs, but with limits off (fail-open). PostgreSQL arrives in Brick 7.
 
 ## Quick start
 
@@ -94,6 +94,7 @@ Interactive API docs are at `/docs` on each application (disabled when `*_ENVIRO
 ```bash
 pytest                    # all tests
 pytest -m "not integration"  # skip the test that launches real server processes
+pytest -m redis              # algorithm tests against a real Redis (skipped if none is running)
 ```
 
 ## Project layout
@@ -109,6 +110,7 @@ QueuingKong/
 │   └── server.py            #   run_server(): starts Uvicorn from settings
 ├── gateway/                 # API gateway (port 8000)
 │   ├── auth/                #   Users, JWTs, API keys, RBAC, /auth and /admin/users
+│   ├── rate_limiting/       #   Redis Lua limiters, identity tiers, 429 handling
 │   └── routing/             #   Service registry, proxy route, reverse proxy, admin API
 ├── services/
 │   ├── user_service/        # Users (port 8001)
@@ -136,7 +138,7 @@ QueuingKong/
 
 | Phase | Bricks |
 |---|---|
-| 1. Backend foundation & gateway | ✅ 1 Foundation · ✅ 2 Reverse proxy · ✅ 3 Auth · 4 Rate limiting · 5 Load balancing |
+| 1. Backend foundation & gateway | ✅ 1 Foundation · ✅ 2 Reverse proxy · ✅ 3 Auth · ✅ 4 Rate limiting · 5 Load balancing |
 | 2. Reliability | 6 Circuit breaker · 7 PostgreSQL · 8 Concurrency · 9 Analytics & logging |
 | 3. Job queue & workers | 10 Message queue · 11 Queue engine · 12 Workers · 13 Retries & DLQ · 14 Scheduling · 15 Reliability |
 | 4. Production | 16 Docker · 17 Monitoring · 18 Testing & performance · 19 Security · 20 Deployment |

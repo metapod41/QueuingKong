@@ -10,13 +10,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from gateway.auth.dependencies import require_roles
 from gateway.auth.models import Role
+from gateway.rate_limiting.dependencies import RateLimited
 from gateway.routing.models import ServiceRoute
 from gateway.routing.registry import RouteConflictError, RouteNotFoundError, ServiceRegistry
 
 router = APIRouter(
     prefix="/admin/services",
     tags=["admin: services"],
-    dependencies=[Depends(require_roles(Role.ADMIN))],
+    dependencies=[RateLimited, Depends(require_roles(Role.ADMIN))],
 )
 
 

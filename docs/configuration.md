@@ -92,6 +92,41 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 Blank values (`GATEWAY_JWT_SECRET_KEY=`) count as unset. Validation errors never print the offending values, so a misconfigured secret doesn't leak into startup logs.
 
+## Redis settings
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `GATEWAY_REDIS_URL` | URL | `redis://127.0.0.1:6379/0` | Shared Redis for all gateway instances. May embed a password (`redis://:secret@host:6379/0`); only host, port and db are ever logged. Use `rediss://` for TLS. |
+| `GATEWAY_REDIS_SOCKET_TIMEOUT_SECONDS` | float, 0-10 | `0.5` | Maximum wait for a Redis reply. This is also the latency each request pays while Redis is hung (fail-open). |
+| `GATEWAY_REDIS_CONNECT_TIMEOUT_SECONDS` | float, 0-10 | `1` | TCP connect timeout |
+| `GATEWAY_REDIS_MAX_CONNECTIONS` | int | `50` | Connection-pool size per gateway process |
+
+Start a local Redis with:
+
+```bash
+docker run -d --name qk-redis -p 127.0.0.1:6379:6379 redis:7.4-alpine
+```
+
+## Rate-limit settings
+
+Rates are written `N/unit` or `N/<k>unit`, where unit is `s`/`second`, `m`/`minute`, `h`/`hour` or `d`/`day`. For example `600/minute`, `5/m`, `100/15m`.
+
+| Variable | Default | Applies to |
+|---|---|---|
+| `GATEWAY_RATE_LIMIT_ENABLED` | `true` | Master switch |
+| `GATEWAY_RATE_LIMIT_ALGORITHM` | `sliding_window` | `fixed_window`, `sliding_window` or `token_bucket` |
+| `GATEWAY_RATE_LIMIT_ANONYMOUS` | `60/minute` | Requests without credentials (public routes), per client IP |
+| `GATEWAY_RATE_LIMIT_USER` | `600/minute` | Requests with a bearer token, per user |
+| `GATEWAY_RATE_LIMIT_API_KEY` | `1200/minute` | Requests with an API key, per key |
+| `GATEWAY_RATE_LIMIT_LOGIN_IP` | `20/minute` | `POST /auth/token`, per client IP |
+| `GATEWAY_RATE_LIMIT_LOGIN_ACCOUNT` | `5/minute` | `POST /auth/token`, per username (all IPs together) |
+| `GATEWAY_RATE_LIMIT_REGISTER_IP` | `10/hour` | `POST /auth/register`, per client IP |
+| `GATEWAY_RATE_LIMIT_FAIL_OPEN` | `true` | Redis unavailable: `true` allows traffic, `false` returns 503 (and Redis becomes part of readiness) |
+| `GATEWAY_RATE_LIMIT_KEY_PREFIX` | `qk:rl` | Redis key namespace |
+| `GATEWAY_TRUSTED_PROXY_HOPS` | `0` | Reverse proxies you operate in front of the gateway. `0` ignores `X-Forwarded-For` entirely. **Never set this higher than the real number of proxies**, or clients can choose their own IP. |
+
+An invalid rate (`lots/minute`, `10/ms`, `0/m`) stops the gateway at startup.
+
 ## Service-specific settings
 
 | Variable | Default | Description |
