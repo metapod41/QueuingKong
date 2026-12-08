@@ -1,0 +1,36 @@
+"""Admin endpoints for traffic management: response cache and abuse blocks."""
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel
+
+from gateway.auth.dependencies import require_roles
+from gateway.auth.models import Role
+from gateway.rate_limiting.dependencies import RateLimited
+
+router = APIRouter(prefix="/admin", tags=["admin: traffic"], dependencies=[RateLimited, Depends(require_roles(Role.ADMIN))])
+
+
+class BlockedSubject(BaseModel):
+    subject: str
+    remaining_seconds: int
+
+
+@router.delete("/cache/{route_name}", status_code=status.HTTP_204_NO_CONTENT, summary="Invalidate a route's cache")
+async def invalidate_cache(route_name: str, request: Request) -> Response:
+    if request.app.state.service_registry.get(route_name) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Service '{route_name}' is not registered")
+    if await request.app.state.cache.invalidate(route_name) is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Cache store unavailable")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/blocks", response_model=list[BlockedSubject], summary="Currently blocked clients")
+async def list_blocks(request: Request) -> list[BlockedSubject]:
+    return [BlockedSubject(**row) for row in await request.app.state.abuse.list_blocked()]
+
+
+@router.delete("/blocks/{subject:path}", status_code=status.HTTP_204_NO_CONTENT, summary="Lift a block")
+async def unblock(subject: str, request: Request) -> Response:
+    if not await request.app.state.abuse.unblock(subject):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"'{subject}' is not blocked")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

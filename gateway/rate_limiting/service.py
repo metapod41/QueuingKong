@@ -43,10 +43,11 @@ FAILURE_LOG_INTERVAL_SECONDS = 30
 
 
 class RateLimitExceeded(Exception):
-    def __init__(self, result: RateLimitResult, scope: str) -> None:
+    def __init__(self, result: RateLimitResult, scope: str, identifier: str = "") -> None:
         super().__init__(f"rate limit exceeded for {scope}")
         self.result = result
         self.scope = scope
+        self.identifier = identifier  # e.g. "ip:203.0.113.9", "user:<id>", "key:<id>"
 
 
 class RateLimiterUnavailable(Exception):
@@ -110,7 +111,7 @@ class RateLimitService:
                 return None
             raise RateLimiterUnavailable from exc
         if not result.allowed:
-            raise RateLimitExceeded(result, scope)
+            raise RateLimitExceeded(result, scope, identifier)
         return result
 
     async def check_request(self, principal: Principal | None, ip: str) -> RateLimitResult | None:

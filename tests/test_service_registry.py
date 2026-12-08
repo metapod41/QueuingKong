@@ -51,13 +51,16 @@ def test_upstream_at_root_forwards_remainder_unchanged() -> None:
 
 def test_duplicate_name_is_a_conflict_unless_replacing() -> None:
     registry = ServiceRegistry([USERS])
-    moved = USERS.model_copy(update={"upstream_url": "http://users-v2:8001/users"})
+    # Rebuilt, not model_copy(update=...): that skips validation, so the copy
+    # would keep the old instances list.
+    moved = ServiceRoute(name="users", prefix="/api/users", upstream_url="http://users-v2:8001/users")
 
     with pytest.raises(RouteConflictError):
         registry.register(moved)
 
     registry.register(moved, replace=True)
     assert registry.get("users") == moved
+    assert registry.resolve("/api/users/1").upstream_url == "http://users-v2:8001/users/1"
 
 
 def test_duplicate_prefix_under_another_name_is_a_conflict() -> None:

@@ -25,14 +25,21 @@ from gateway.auth.repository import InMemoryApiKeyRepository, InMemoryUserReposi
 from gateway.auth.routes import router as auth_router
 from gateway.auth.service import AuthService
 from gateway.auth.tokens import TokenService
+from gateway.abuse.detector import AbuseDetector
+from gateway.abuse.hooks import register_abuse_hooks
+from gateway.caching.cache import ResponseCache
 from gateway.config import GatewaySettings, get_settings
+from gateway.load_balancing.health import HealthChecker
+from gateway.load_balancing.pool import UpstreamPool
 from gateway.rate_limiting.algorithms import create_limiter
 from gateway.rate_limiting.service import RateLimitService, register_rate_limit_handlers
 from gateway.routes import router
 from gateway.routing.admin import router as admin_router
 from gateway.routing.proxy import ReverseProxy, create_upstream_client
+from gateway.routing.pipeline import ProxyPipeline
 from gateway.routing.registry import ServiceRegistry
 from gateway.routing.route import ProxyRoute
+from gateway.traffic_admin import router as traffic_admin_router
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +112,33 @@ def build_app(
         max_connections=settings.redis_max_connections,
     )
     rate_limits = build_rate_limits(settings, redis, clock)
+    pool = UpstreamPool(
+        healthy_threshold=settings.health_check_healthy_threshold,
+        unhealthy_threshold=settings.health_check_unhealthy_threshold,
+        passive_checks=settings.health_check_enabled,
+    )
+    cache = ResponseCache(
+        redis,
+        prefix=settings.cache_key_prefix,
+        max_body_bytes=settings.cache_max_body_bytes,
+        enabled=settings.cache_enabled,
+    )
+    abuse = AbuseDetector(
+        redis,
+        prefix=settings.abuse_key_prefix,
+        threshold=settings.abuse_strike_threshold,
+        window_seconds=settings.abuse_window_seconds,
+        block_seconds=settings.abuse_block_seconds,
+        enabled=settings.abuse_detection_enabled,
+    )
+    pipeline = ProxyPipeline(
+        auth=auth,
+        rate_limits=rate_limits,
+        abuse=abuse,
+        cache=cache,
+        pool=pool,
+        trusted_proxy_hops=settings.trusted_proxy_hops,
+    )
 
     @asynccontextmanager
     async def resources(app: FastAPI) -> AsyncIterator[None]:
@@ -123,10 +157,25 @@ def build_app(
             app.state.proxy = ReverseProxy(client, settings)
             for route in registry.list():
                 access = "public" if route.public else "authenticated"
-                logger.info("Route %s -> %s (%s, %s)", route.prefix, route.upstream_url, route.name, access)
+                targets = ", ".join(instance.url for instance in route.instances)
+                logger.info("Route %s -> [%s] (%s, %s, %s)", route.prefix, targets, route.name, access,
+                            route.load_balancing)
+            checker = None
+            if settings.health_check_enabled:
+                checker = HealthChecker(
+                    client,
+                    registry,
+                    pool,
+                    interval=settings.health_check_interval_seconds,
+                    timeout=settings.health_check_timeout_seconds,
+                )
+                checker.start()
+                app.state.health_checker = checker
             try:
                 yield
             finally:
+                if checker is not None:
+                    await checker.stop()
                 app.state.proxy = None
                 if owns_redis:
                     await redis.aclose()
@@ -143,16 +192,21 @@ def build_app(
         settings,
         title="QueuingKong API Gateway",
         description="Central entry point for QueuingKong backend services.",
-        routers=[router, auth_router, admin_users_router, admin_router],
+        routers=[router, auth_router, admin_users_router, admin_router, traffic_admin_router],
         readiness_checks=readiness,
         resources=resources,
     )
     register_auth_exception_handlers(app)
     register_rate_limit_handlers(app)
+    register_abuse_hooks(app)  # after the handlers it wraps
     app.state.service_registry = registry
     app.state.auth = auth
     app.state.redis = redis
     app.state.rate_limits = rate_limits
+    app.state.pool = pool
+    app.state.cache = cache
+    app.state.abuse = abuse
+    app.state.pipeline = pipeline
     app.state.proxy = None
     # Appended last: the gateway's own endpoints are matched first.
     app.router.routes.append(ProxyRoute(registry))

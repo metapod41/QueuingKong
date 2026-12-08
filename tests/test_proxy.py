@@ -6,7 +6,6 @@ from fastapi.testclient import TestClient
 
 from gateway.routing.models import ServiceRoute
 from gateway.routing.proxy import rewrite_location
-from gateway.routing.registry import RouteMatch
 
 # --- What gets forwarded -----------------------------------------------------
 
@@ -255,9 +254,7 @@ def test_connect_timeout_never_exceeds_route_timeout(make_gateway, make_recorder
 
 # --- Location rewriting --------------------------------------------------------
 
-MATCH = RouteMatch(
-    route=ServiceRoute(name="users", prefix="/api/users", upstream_url="http://127.0.0.1:8001/users"), remainder=""
-)
+USERS_URL = "http://127.0.0.1:8001/users"
 
 
 @pytest.mark.parametrize(
@@ -275,13 +272,12 @@ MATCH = RouteMatch(
     ],
 )
 def test_rewrite_location(location: str, expected: str) -> None:
-    assert rewrite_location(location, MATCH, "https://gw.example.com/") == expected
+    assert rewrite_location(location, USERS_URL, "/api/users", "https://gw.example.com/") == expected
 
 
 def test_location_rewrite_for_root_upstream() -> None:
-    match = RouteMatch(route=ServiceRoute(name="s", prefix="/svc", upstream_url="http://s:9000"), remainder="")
-    assert rewrite_location("/health", match, "http://gw/") == "http://gw/svc/health"
-    assert rewrite_location("http://s:9000/x", match, "http://gw/") == "http://gw/svc/x"
+    assert rewrite_location("/health", "http://s:9000", "/svc", "http://gw/") == "http://gw/svc/health"
+    assert rewrite_location("http://s:9000/x", "http://s:9000", "/svc", "http://gw/") == "http://gw/svc/x"
 
 
 # --- Lifecycle -----------------------------------------------------------------

@@ -4,9 +4,11 @@ Every endpoint requires the ``admin`` role: whoever controls the registry
 controls where all traffic goes.
 """
 
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel
 
 from gateway.auth.dependencies import require_roles
 from gateway.auth.models import Role
@@ -19,6 +21,17 @@ router = APIRouter(
     tags=["admin: services"],
     dependencies=[RateLimited, Depends(require_roles(Role.ADMIN))],
 )
+
+
+class InstanceStatus(BaseModel):
+    url: str
+    weight: int
+    healthy: bool
+    in_flight: int
+    total_requests: int
+    consecutive_failures: int
+    last_checked: datetime | None
+    last_error: str | None
 
 
 def get_registry(request: Request) -> ServiceRegistry:
@@ -49,20 +62,32 @@ async def register_service(route: ServiceRoute, registry: Registry) -> ServiceRo
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
 
 
+@router.get("/{name}/instances", response_model=list[InstanceStatus], summary="Instance health and load")
+async def service_instances(name: str, registry: Registry, request: Request) -> list[InstanceStatus]:
+    route = registry.get(name)
+    if route is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Service '{name}' is not registered")
+    return [InstanceStatus(**row) for row in request.app.state.pool.snapshot(route)]
+
+
 @router.put("/{name}", response_model=ServiceRoute, summary="Create or replace a service")
-async def replace_service(name: str, route: ServiceRoute, registry: Registry) -> ServiceRoute:
+async def replace_service(name: str, route: ServiceRoute, registry: Registry, request: Request) -> ServiceRoute:
     if route.name != name:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Body name must match the URL")
     try:
-        return registry.register(route, replace=True)
+        registered = registry.register(route, replace=True)
     except RouteConflictError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    # Responses cached from the old definition (other upstream, other policy) are now suspect.
+    await request.app.state.cache.invalidate(name)
+    return registered
 
 
 @router.delete("/{name}", status_code=status.HTTP_204_NO_CONTENT, summary="Deregister a service")
-async def deregister_service(name: str, registry: Registry) -> Response:
+async def deregister_service(name: str, registry: Registry, request: Request) -> Response:
     try:
         registry.deregister(name)
     except RouteNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    await request.app.state.cache.invalidate(name)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

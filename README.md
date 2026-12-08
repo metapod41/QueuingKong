@@ -9,7 +9,7 @@ QueuingKong combines two systems:
 
 The core gateway and queue logic (routing, rate limiting, load balancing, circuit breaking, queueing, scheduling, worker coordination) is implemented in this repository rather than delegated to existing frameworks. FastAPI, Redis, PostgreSQL, Docker and Prometheus are used as supporting infrastructure.
 
-> **Status:** Brick 4 of 20 (distributed rate limiting). The gateway authenticates callers with JWTs or API keys, enforces role-based access per route, and applies Redis-backed rate limits (sliding window, token bucket or fixed window) shared by every gateway instance, including brute-force protection on login. Load balancing arrives in Brick 5. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
+> **Status:** Brick 5 of 20 (traffic management). The gateway authenticates callers, enforces per-route RBAC and Redis-backed rate limits, load-balances across multiple healthy instances of each service (round robin, weighted, least connections) with active and passive health checks, caps per-service concurrency, caches GET responses in Redis, and temporarily blocks abusive clients. Circuit breakers arrive in Brick 6. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
 
 ## Architecture (current)
 
@@ -111,7 +111,10 @@ QueuingKong/
 ├── gateway/                 # API gateway (port 8000)
 │   ├── auth/                #   Users, JWTs, API keys, RBAC, /auth and /admin/users
 │   ├── rate_limiting/       #   Redis Lua limiters, identity tiers, 429 handling
-│   └── routing/             #   Service registry, proxy route, reverse proxy, admin API
+│   ├── load_balancing/      #   Strategies, instance health and in-flight tracking
+│   ├── caching/             #   Redis response cache with versioned invalidation
+│   ├── abuse/               #   Strike-based temporary blocking
+│   └── routing/             #   Registry, proxy route, request pipeline, reverse proxy, admin API
 ├── services/
 │   ├── user_service/        # Users (port 8001)
 │   ├── product_service/     # Product catalogue (port 8002)
@@ -138,7 +141,7 @@ QueuingKong/
 
 | Phase | Bricks |
 |---|---|
-| 1. Backend foundation & gateway | ✅ 1 Foundation · ✅ 2 Reverse proxy · ✅ 3 Auth · ✅ 4 Rate limiting · 5 Load balancing |
+| 1. Backend foundation & gateway | ✅ 1 Foundation · ✅ 2 Reverse proxy · ✅ 3 Auth · ✅ 4 Rate limiting · ✅ 5 Load balancing |
 | 2. Reliability | 6 Circuit breaker · 7 PostgreSQL · 8 Concurrency · 9 Analytics & logging |
 | 3. Job queue & workers | 10 Message queue · 11 Queue engine · 12 Workers · 13 Retries & DLQ · 14 Scheduling · 15 Reliability |
 | 4. Production | 16 Docker · 17 Monitoring · 18 Testing & performance · 19 Security · 20 Deployment |

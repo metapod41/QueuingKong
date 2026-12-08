@@ -62,6 +62,12 @@ Route validation rules:
 - `roles`: optional list of `admin` / `user`; the caller needs one of them for every method.
 - `write_roles`: optional list; the caller also needs one of them for POST/PUT/PATCH/DELETE.
 - A public route can't declare `roles` or `write_roles`.
+- `instances`: instead of `upstream_url`, a list of `{"url": ..., "weight": 1-1000}` (unique URLs, up to 100). Give exactly one of `upstream_url` or `instances`.
+- `load_balancing`: `round_robin` (default), `weighted_round_robin` or `least_connections`.
+- `health_check_path`: path probed on each instance's origin, default `/health`.
+- `max_concurrent_requests`: optional in-flight cap across all instances (503 when exceeded).
+- `cache_ttl_seconds`: optional, 1-86400; enables response caching for GETs.
+- `cache_scope`: `user` (default, one entry per caller) or `shared` (one entry for everyone; only for responses identical for all callers).
 
 Example, pointing the users route at another host with a longer timeout:
 
@@ -126,6 +132,24 @@ Rates are written `N/unit` or `N/<k>unit`, where unit is `s`/`second`, `m`/`minu
 | `GATEWAY_TRUSTED_PROXY_HOPS` | `0` | Reverse proxies you operate in front of the gateway. `0` ignores `X-Forwarded-For` entirely. **Never set this higher than the real number of proxies**, or clients can choose their own IP. |
 
 An invalid rate (`lots/minute`, `10/ms`, `0/m`) stops the gateway at startup.
+
+## Traffic-management settings
+
+| Variable | Default | Description |
+|---|---|---|
+| `GATEWAY_HEALTH_CHECK_ENABLED` | `true` | Active health checks. Passive ejection (on connect errors and timeouts) is only enabled together with them. |
+| `GATEWAY_HEALTH_CHECK_INTERVAL_SECONDS` | `5` | Time between probe rounds (0.5-300) |
+| `GATEWAY_HEALTH_CHECK_TIMEOUT_SECONDS` | `2` | Per-probe timeout |
+| `GATEWAY_HEALTH_CHECK_HEALTHY_THRESHOLD` | `2` | Consecutive successes before an ejected instance returns |
+| `GATEWAY_HEALTH_CHECK_UNHEALTHY_THRESHOLD` | `2` | Consecutive failures before an instance is ejected |
+| `GATEWAY_CACHE_ENABLED` | `true` | Master switch for response caching (each route also needs `cache_ttl_seconds`) |
+| `GATEWAY_CACHE_MAX_BODY_BYTES` | `1048576` | Larger responses are streamed but not cached |
+| `GATEWAY_CACHE_KEY_PREFIX` | `qk:cache` | Redis key namespace |
+| `GATEWAY_ABUSE_DETECTION_ENABLED` | `true` | Strike-based blocking |
+| `GATEWAY_ABUSE_STRIKE_THRESHOLD` | `20` | Strikes (429s on own budget, invalid credentials) that trigger a block |
+| `GATEWAY_ABUSE_WINDOW_SECONDS` | `300` | Window in which strikes accumulate |
+| `GATEWAY_ABUSE_BLOCK_SECONDS` | `900` | Block duration |
+| `GATEWAY_ABUSE_KEY_PREFIX` | `qk:abuse` | Redis key namespace |
 
 ## Service-specific settings
 

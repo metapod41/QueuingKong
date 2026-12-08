@@ -49,10 +49,10 @@ Proxied requests get exactly the service's responses (status, headers, body), do
 | `400` | The path contains `.`/`..` segments, a backslash or a NUL byte (including percent-encoded forms) |
 | `401` | No credentials on a private route, or invalid, expired or revoked credentials. Includes `WWW-Authenticate: Bearer ...` |
 | `403` | Authenticated, but missing a role the route requires |
-| `429` | Rate limit exceeded. Includes `Retry-After` |
+| `429` | Rate limit exceeded, or the client is temporarily blocked after repeated violations. Includes `Retry-After` |
 | `404` | No registered prefix matches the path |
-| `502` | The service is unreachable or returned a malformed response |
-| `503` | The gateway's upstream connection pool is exhausted, or the gateway is still starting |
+| `502` | The chosen instance is unreachable or returned a malformed response |
+| `503` | The service is at its concurrency cap (`Retry-After: 1`), has no healthy instances (`Retry-After: 5`), the gateway's connection pool is exhausted, or the gateway is still starting |
 | `504` | The service didn't respond within the route's timeout |
 
 ### Headers added to upstream requests
@@ -60,6 +60,10 @@ Proxied requests get exactly the service's responses (status, headers, body), do
 `X-Forwarded-For` (client address appended to any existing chain), `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Prefix` (the matched prefix, for example `/api/users`).
 
 For authenticated callers: `X-User-Id` (UUID), `X-User-Name`, `X-User-Roles` (comma-separated, including implied roles, for example `admin,user`), `X-Auth-Method` (`jwt` or `api_key`). Client-supplied copies of these headers are always removed. `Authorization` and `X-API-Key` aren't forwarded.
+
+### Caching headers
+
+On routes with caching, GET responses carry `X-Cache: MISS` (fetched from the service) or `X-Cache: HIT` (served from Redis, plus `Age` in seconds). Send `Cache-Control: no-cache` to force a fresh copy, or `no-store` to bypass the cache.
 
 ### Rate limits
 
@@ -149,7 +153,32 @@ Route body:
  "timeout_seconds": 30, "public": false, "roles": [], "write_roles": ["admin"]}
 ```
 
-Changes take effect for the next request. A request already in flight finishes against the route it started with. Registrations are in memory: they're lost on restart and not shared between gateway instances (persistence comes in Brick 7).
+Changes take effect for the next request. A request already in flight finishes against the route it started with. Replacing or removing a route also invalidates its cached responses.
+
+Several instances with load balancing and caching:
+
+```json
+{"name": "search", "prefix": "/api/search",
+ "instances": [{"url": "http://10.0.0.5:9000", "weight": 2}, {"url": "http://10.0.0.6:9000"}],
+ "load_balancing": "weighted_round_robin", "health_check_path": "/health",
+ "max_concurrent_requests": 200, "cache_ttl_seconds": 30, "cache_scope": "shared"}
+```
+
+| Method | Path | Success | Errors |
+|---|---|---|---|
+| `GET` | `/admin/services/{name}/instances` | `200` per instance: `url`, `weight`, `healthy`, `in_flight`, `total_requests`, `consecutive_failures`, `last_checked`, `last_error` | `404` |
+
+### Admin: cache and blocks
+
+Requires the `admin` role.
+
+| Method | Path | Success | Errors |
+|---|---|---|---|
+| `DELETE` | `/admin/cache/{route}` | `204`: every cached response of the route becomes unreachable | `404` unknown route, `503` Redis unavailable |
+| `GET` | `/admin/blocks` | `200` `[{"subject": "ip:203.0.113.66", "remaining_seconds": 840}]` | |
+| `DELETE` | `/admin/blocks/{subject}` | `204` lifts the block (and resets strikes) | `404` not blocked |
+
+Subjects are `ip:<address or /64>`, `user:<uuid>` or `key:<key id>`. Registrations are in memory: they're lost on restart and not shared between gateway instances (persistence comes in Brick 7).
 
 ## User Service (`:8001`)
 

@@ -33,10 +33,14 @@ class RouteMatch:
     route: ServiceRoute
     remainder: str  # raw (still percent-encoded) path after the prefix; "" or "/..."
 
+    def url_for(self, instance_url: str) -> str:
+        """Upstream URL without query string: the prefix replaced by the instance's path."""
+        return instance_url + self.remainder
+
     @property
     def upstream_url(self) -> str:
-        """Upstream URL without query string: the prefix replaced by the upstream path."""
-        return self.route.upstream_url + self.remainder
+        """URL on the route's first instance (convenient for single-instance routes)."""
+        return self.url_for(self.route.instances[0].url)
 
 
 class ServiceRegistry:

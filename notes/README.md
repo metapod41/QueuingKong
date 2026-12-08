@@ -8,6 +8,7 @@ One PDF per brick, covering the concepts it introduced, its architecture decisio
 | 2. Reverse proxy and routing | [brick-02-reverse-proxy-routing.pdf](brick-02-reverse-proxy-routing.pdf) |
 | 3. Authentication and authorization | [brick-03-authentication-authorization.pdf](brick-03-authentication-authorization.pdf) |
 | 4. Redis and distributed rate limiting | [brick-04-redis-rate-limiting.pdf](brick-04-redis-rate-limiting.pdf) |
+| 5. Traffic management and load balancing | [brick-05-traffic-management.pdf](brick-05-traffic-management.pdf) |
 
 ## Editing
 

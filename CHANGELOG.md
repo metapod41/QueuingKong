@@ -5,6 +5,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
+Brick 5: traffic management and load balancing.
+
+### Added
+- Multiple instances per service: `instances` (URL and weight) on routes; `upstream_url` remains as shorthand for one instance.
+- Load balancing (`gateway/load_balancing/`): round robin, smooth weighted round robin and least connections, per route.
+- Active health checks (background probes with healthy/unhealthy hysteresis thresholds) and passive ejection on connection errors and timeouts. Unhealthy instances get no traffic; no healthy instance means 503.
+- In-flight tracking with leases released exactly once (stream end, client disconnect or transport error).
+- Request throttling: per-service `max_concurrent_requests` (503 with `Retry-After`).
+- Redis response cache (`gateway/caching/`): GET 200 responses on routes with `cache_ttl_seconds`; per-user (default) or shared scope; `X-Cache` and `Age` headers; `Cache-Control: no-cache/no-store` honoured; strict cacheability rules (no `Set-Cookie`, `private`, `no-store` or unknown `Vary`); size limit.
+- Cache invalidation by TTL, by successful writes through the route, by `DELETE /admin/cache/{route}`, and by route replacement or removal. O(1) via per-route key versions; race-safe against fills that started before an invalidation.
+- Abusive-client detection (`gateway/abuse/`): strikes for invalid credentials and rate-limit violations; temporary blocks (429 with `Retry-After`) checked before authentication; `GET /admin/blocks`, `DELETE /admin/blocks/{subject}`.
+- `GET /admin/services/{name}/instances`: per-instance health and load.
+- `ProxyPipeline`: the ordered per-request steps, extracted from `ProxyRoute`.
+- About 95 tests, including strategy sequences, hysteresis, failover, in-flight accounting, cache isolation between users, the invalidation race, and block/unblock flows, with cache and abuse stores run against fakeredis and a real Redis.
+
+### Changed
+- `rewrite_location` takes the chosen instance's URL.
+- `RateLimitExceeded` carries the identifier it was counted against.
+
 ## [0.4.0] - 2026-12-09
 
 Brick 4: Redis and distributed rate limiting.

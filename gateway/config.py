@@ -82,6 +82,27 @@ class GatewaySettings(BaseServiceSettings):
     # are read from X-Forwarded-For only that many hops deep; 0 ignores the header.
     trusted_proxy_hops: int = Field(default=0, ge=0, le=5)
 
+    # Upstream health checks (active probing; passive ejection on connect errors/timeouts)
+    health_check_enabled: bool = True
+    health_check_interval_seconds: float = Field(default=5.0, ge=0.5, le=300)
+    health_check_timeout_seconds: float = Field(default=2.0, gt=0, le=60)
+    # Consecutive results needed to change state (hysteresis against flapping).
+    health_check_healthy_threshold: int = Field(default=2, ge=1, le=10)
+    health_check_unhealthy_threshold: int = Field(default=2, ge=1, le=10)
+
+    # Response caching (enabled per route with cache_ttl_seconds)
+    cache_enabled: bool = True
+    cache_max_body_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
+    cache_key_prefix: str = Field(default="qk:cache", pattern=r"^[A-Za-z0-9:_-]{1,32}$")
+
+    # Abusive-client detection: `threshold` strikes (429s, invalid credentials)
+    # within `window` seconds block the client for `block` seconds.
+    abuse_detection_enabled: bool = True
+    abuse_strike_threshold: int = Field(default=20, ge=2, le=10_000)
+    abuse_window_seconds: int = Field(default=300, ge=10, le=86_400)
+    abuse_block_seconds: int = Field(default=900, ge=10, le=604_800)
+    abuse_key_prefix: str = Field(default="qk:abuse", pattern=r"^[A-Za-z0-9:_-]{1,32}$")
+
     @field_validator("jwt_secret_key", "bootstrap_admin_username", "bootstrap_admin_password", mode="before")
     @classmethod
     def _blank_means_unset(cls, value: object) -> object:

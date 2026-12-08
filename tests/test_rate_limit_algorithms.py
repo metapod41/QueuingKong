@@ -7,10 +7,7 @@ so they never touch other data. Without a server, the real-Redis cases skip.
 """
 
 import asyncio
-import os
-import socket
 import uuid
-from urllib.parse import urlsplit
 
 import fakeredis
 import pytest
@@ -24,33 +21,7 @@ from gateway.rate_limiting.algorithms import (
 )
 from gateway.rate_limiting.rates import Rate
 
-REAL_REDIS_URL = os.environ.get("QK_TEST_REDIS_URL", "redis://127.0.0.1:6379/15")
-
-
-def _real_redis_reachable() -> bool:
-    parts = urlsplit(REAL_REDIS_URL)
-    try:
-        with socket.create_connection((parts.hostname, parts.port or 6379), timeout=0.3):
-            return True
-    except OSError:
-        return False
-
-
-REAL_REDIS = _real_redis_reachable()
-
-
-@pytest.fixture(params=["fake", pytest.param("real", marks=pytest.mark.redis)])
-async def redis(request):
-    if request.param == "fake":
-        client = fakeredis.FakeAsyncRedis(server=fakeredis.FakeServer())
-        yield client
-        await client.aclose()
-        return
-    if not REAL_REDIS:
-        pytest.skip(f"no Redis at {REAL_REDIS_URL}")
-    client = Redis.from_url(REAL_REDIS_URL)
-    yield client
-    await client.aclose()
+from conftest import REAL_REDIS_URL  # noqa: E402  (fixture `redis` lives in conftest)
 
 
 @pytest.fixture

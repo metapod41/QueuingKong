@@ -389,11 +389,98 @@ Keys: `qk:rl:<algorithm>:<scope>:<identifier>`, for example `qk:rl:sliding_windo
 
 Measured with a hung (paused) Redis: requests still succeed under fail-open, but each one waits for the Redis socket timeout (about 0.5 s instead of about 15 ms). Skipping a known-dead Redis for a cooldown period is a circuit breaker, which arrives in Brick 6.
 
+## Traffic management (Brick 5)
+
+A service can run as several instances. The gateway spreads requests across the healthy ones, protects each service with a concurrency cap, serves repeat GETs from a Redis cache, and blocks clients that keep misbehaving.
+
+### The request pipeline
+
+`ProxyRoute` hands every proxied request to `ProxyPipeline` (`gateway/routing/pipeline.py`). Cheap rejections come first:
+
+```mermaid
+flowchart TD
+    A[Request] --> B{"IP blocked?"}
+    B -- yes --> X1["429 blocked"]
+    B -- no --> C["authenticate"]
+    C -- invalid --> X2["401 (+ strike)"]
+    C --> D{"identity blocked?<br/>rate limit"}
+    D -- exceeded --> X3["429 (+ strike)"]
+    D --> E["authorize"]
+    E -- denied --> X4["403"]
+    E --> F{"cacheable GET?<br/>cache hit?"}
+    F -- hit --> H1["200 from Redis<br/>X-Cache: HIT"]
+    F -- miss --> G{"service at<br/>concurrency cap?"}
+    G -- yes --> X5["503 Retry-After: 1"]
+    G -- no --> I{"healthy<br/>instance?"}
+    I -- none --> X6["503 Retry-After: 5"]
+    I --> J["forward to chosen instance<br/>stream response back"]
+    J --> K["on finish: release in-flight,<br/>passive health, fill cache;<br/>successful write: invalidate"]
+```
+
+### Components
+
+| Module | Responsibility |
+|---|---|
+| `routing/models.py` | `UpstreamInstance(url, weight)`; route fields `instances`, `load_balancing`, `health_check_path`, `max_concurrent_requests`, `cache_ttl_seconds`, `cache_scope` |
+| `load_balancing/strategies.py` | Round robin, smooth weighted round robin (nginx), least connections (in-flight divided by weight) |
+| `load_balancing/pool.py` | Per-instance health and in-flight counts; `acquire()` returns a `Lease` released when the exchange ends |
+| `load_balancing/health.py` | Background active health checks with hysteresis thresholds |
+| `caching/cache.py` | Redis response cache: cacheability rules, per-user or shared keys, versioned invalidation |
+| `abuse/detector.py`, `abuse/hooks.py` | Strike counting in the 401/429 exception handlers; temporary blocks |
+| `routing/pipeline.py` | The ordered steps above |
+| `traffic_admin.py` | `/admin/cache/{route}`, `/admin/blocks` |
+
+### Load balancing
+
+| Strategy | Picks | Good for |
+|---|---|---|
+| `round_robin` (default) | Each healthy instance in turn | Identical instances, uniform requests |
+| `weighted_round_robin` | In proportion to `weight`, interleaved (5:1:1 gives a a b a c a a) | Instances of different sizes; gradual canary rollout |
+| `least_connections` | Fewest in-flight requests per unit of weight; ties rotate | Uneven request durations, slow instances |
+
+In-flight counts are local to each gateway process, so each gateway balances its own traffic, like nginx. Every request holds a `Lease` on its instance, released exactly once: when the response has finished streaming, when the client disconnects, or when the transport fails. A test checks that in-flight counts return to zero after successes and errors alike.
+
+### Health
+
+- **Active:** every `health_check_interval_seconds`, each instance's `<origin><health_check_path>` (default `/health`) is probed concurrently; any 2xx counts as success.
+- **Passive:** a real request that fails to connect or times out counts as a failure for its instance. Upstream 5xx responses don't count here; that's the circuit breaker's job (Brick 6).
+- **Hysteresis:** ejection after `unhealthy_threshold` consecutive failures, readmission after `healthy_threshold` consecutive successful probes.
+- Instances start healthy (optimistic). If no instance is healthy, the gateway answers **503** instead of sending traffic to known-dead hosts.
+- Passive ejection is enabled only when active checks are, because only active checks can readmit an instance.
+
+Measured with three real instances and one killed under traffic: 29 of 30 requests succeeded; one got a 502 before the instance was ejected; the restarted instance was readmitted after two successful probes. Retrying that one failed request on another instance is safe for connection failures, and comes with Brick 6.
+
+### Request throttling
+
+`max_concurrent_requests` caps in-flight requests across all of a service's instances. Beyond it, the gateway answers `503` with `Retry-After: 1` without contacting the service. Unlike per-client rate limits, this protects a service from *aggregate* overload.
+
+### Response caching
+
+| Rule | Detail |
+|---|---|
+| What | `GET` on routes with `cache_ttl_seconds`; only `200` without `Set-Cookie`, `Cache-Control: private/no-store/no-cache`, or `Vary` beyond `Accept`/`Accept-Encoding`; body at most `GATEWAY_CACHE_MAX_BODY_BYTES` |
+| Key | Method, raw path, raw query, `Accept`, `Accept-Encoding`, plus caller identity and roles when `cache_scope="user"` (default) |
+| Client control | `Cache-Control: no-cache` refreshes; `no-store` bypasses |
+| Headers | `X-Cache: HIT/MISS`, `Age` on hits; rate limits still apply to hits |
+| Invalidation | TTL; any successful write (POST/PUT/PATCH/DELETE) through the route; `DELETE /admin/cache/{route}`; route replacement or removal |
+| Failure | Redis unavailable: requests go upstream (fail open) |
+
+Invalidation is an O(1) `INCR` of a per-route version embedded in every key. Each fill is stored under the version read at lookup time, so a response that was fetched before an invalidation can't be stored as fresh after it. Keys use a `{route}` hash tag, so a route's keys share one Redis Cluster slot.
+
+### Abusive-client detection
+
+| Strike | Subject |
+|---|---|
+| Invalid credentials (401, not "no credentials") | Client IP (or /64) |
+| Rate limited (429) on its own budget | IP, user or API key; never the per-account login limit, so attackers can't get their victim blocked |
+
+`GATEWAY_ABUSE_STRIKE_THRESHOLD` strikes within `GATEWAY_ABUSE_WINDOW_SECONDS` block the subject for `GATEWAY_ABUSE_BLOCK_SECONDS`. Blocked requests get `429` with the remaining time as `Retry-After`, before authentication runs. An IP block affects everyone behind that IP, including admins. Admins can list and lift blocks.
+
 ## Planned evolution
 
 | Brick | Architectural change |
 |---|---|
-| 5–6 | Load balancing and circuit breaking added to the gateway's request pipeline |
+| 6 | Circuit breaking and retries added to the gateway's request pipeline |
 | 7 | Repositories move to PostgreSQL |
 | 10–15 | A job queue package and worker processes are added alongside the gateway |
 

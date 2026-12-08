@@ -13,10 +13,6 @@ from fastapi import HTTPException, Request, status
 from starlette.routing import BaseRoute, Match, NoMatchFound
 from starlette.types import Receive, Scope, Send
 
-from gateway.auth.dependencies import authenticate_headers
-from gateway.auth.policy import authorize_route
-from gateway.rate_limiting.identity import client_ip
-from gateway.rate_limiting.service import rate_limit_headers
 from gateway.routing.registry import RouteMatch, ServiceRegistry
 
 
@@ -68,21 +64,8 @@ class ProxyRoute(BaseRoute):
         if proxy is None:  # lifespan has not run (or has already finished)
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Gateway is not ready")
 
-        request = Request(scope, receive)
-        # Authenticate whenever credentials are present, even on public routes:
-        # a bad token is reported as 401 rather than silently treated as anonymous.
-        principal = authenticate_headers(state.auth, request.headers)
-        # Limit before authorizing, so repeated forbidden attempts also use up
-        # quota; after authenticating, so the limit follows the caller's identity.
-        limit = await state.rate_limits.check_request(principal, client_ip(request, state.settings.trusted_proxy_hops))
-        authorize_route(principal, route_match.route, request.method)
-
-        response = await proxy.forward(request, route_match, principal)
-        if limit is not None:
-            response.raw_headers += [
-                (name.lower().encode("latin-1"), value.encode("latin-1"))
-                for name, value in rate_limit_headers(limit).items()
-            ]
+        # Authentication, limits, caching and load balancing: see pipeline.py.
+        response = await state.pipeline.handle(Request(scope, receive), route_match, proxy)
         await response(scope, receive, send)
 
     def url_path_for(self, name: str, /, **path_params: object):  # noqa: ANN201

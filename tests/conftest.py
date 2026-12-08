@@ -5,12 +5,15 @@ Every fixture builds a fresh application with explicit settings and
 never share in-memory state with each other.
 """
 
+import os
+import socket
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 
 import fakeredis
 import httpx
 import pytest
+from redis.asyncio import Redis
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pwdlib.hashers.argon2 import Argon2Hasher
@@ -44,6 +47,9 @@ FAST_HASHER = Argon2Hasher(time_cost=1, memory_cost=1024, parallelism=1)
 def gateway_settings(**overrides) -> GatewaySettings:
     defaults = {
         "environment": "testing",
+        # Background probes would show up in recording upstreams; tests that
+        # need them enable health checks explicitly.
+        "health_check_enabled": False,
         "jwt_secret_key": TEST_JWT_SECRET,
         "bootstrap_admin_username": ADMIN_USERNAME,
         "bootstrap_admin_password": ADMIN_PASSWORD,
@@ -51,9 +57,9 @@ def gateway_settings(**overrides) -> GatewaySettings:
     return GatewaySettings(_env_file=None, **(defaults | overrides))
 
 
-def login(client: TestClient, username: str, password: str) -> dict[str, str]:
+def login(client: TestClient, username: str, password: str, headers: dict | None = None) -> dict[str, str]:
     """Return an Authorization header for the given account."""
-    response = client.post("/auth/token", json={"username": username, "password": password})
+    response = client.post("/auth/token", json={"username": username, "password": password}, headers=headers)
     assert response.status_code == 200, response.text
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
@@ -236,3 +242,39 @@ def make_gateway() -> Iterator[Callable[..., TestClient]]:
 @pytest.fixture
 def make_routing_transport() -> type[HostRoutingTransport]:
     return HostRoutingTransport
+
+
+# --- Fake or real Redis -------------------------------------------------------------
+# Tests using the `redis` fixture run twice: against fakeredis and against a real
+# Redis (marked `redis`; skipped when none is reachable). They use database 15
+# and unique keys, so they never touch other data.
+
+REAL_REDIS_URL = os.environ.get("QK_TEST_REDIS_URL", "redis://127.0.0.1:6379/15")
+
+
+def _real_redis_reachable() -> bool:
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(REAL_REDIS_URL)
+    try:
+        with socket.create_connection((parts.hostname, parts.port or 6379), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+REAL_REDIS = _real_redis_reachable()
+
+
+@pytest.fixture(params=["fake", pytest.param("real", marks=pytest.mark.redis)])
+async def redis(request):
+    if request.param == "fake":
+        client = fakeredis.FakeAsyncRedis(server=fakeredis.FakeServer())
+        yield client
+        await client.aclose()
+        return
+    if not REAL_REDIS:
+        pytest.skip(f"no Redis at {REAL_REDIS_URL}")
+    client = Redis.from_url(REAL_REDIS_URL)
+    yield client
+    await client.aclose()

@@ -25,11 +25,18 @@ gateway's memory.
 Transport failures become gateway errors in the standard error envelope:
 502 (cannot connect / broken response), 504 (timed out), 503 (local
 connection pool exhausted).
+
+The caller picks the upstream instance (load balancing) and is told exactly
+once how the exchange ended, through ``on_finish(outcome, body)``: right away
+for transport errors, or when the streamed response has been fully sent or
+aborted. ``body`` is the complete response body when ``capture_limit`` was
+set and the body fit within it (for caching), else None.
 """
 
 import logging
 import ssl
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from enum import StrEnum
 from functools import cache
 
 import httpx
@@ -69,6 +76,22 @@ _REQUEST_HEADERS_SET_BY_PROXY = (
     | frozenset({"authorization", "x-api-key"})
     | IDENTITY_HEADERS
 )
+
+
+class Outcome(StrEnum):
+    OK = "ok"
+    CONNECT_ERROR = "connect_error"  # never reached the instance: counts against its health
+    TIMEOUT = "timeout"  # connect/read/write timeout: counts against its health
+    POOL_EXHAUSTED = "pool_exhausted"  # the gateway's own limit, not the instance's fault
+    PROTOCOL_ERROR = "protocol_error"
+    ABORTED = "aborted"  # failed or disconnected mid-stream
+
+
+FinishCallback = Callable[[Outcome, bytes | None], Awaitable[None]]
+
+
+async def _ignore_finish(outcome: Outcome, body: bytes | None) -> None:
+    return None
 
 
 def _connection_tokens(headers: Iterable[tuple[str, str]]) -> set[str]:
@@ -115,16 +138,15 @@ def build_upstream_headers(
     return headers
 
 
-def rewrite_location(location: str, match: RouteMatch, gateway_base_url: str) -> str:
-    """Map a redirect target inside the upstream's path space onto the gateway.
+def rewrite_location(location: str, upstream_url: str, prefix: str, gateway_base_url: str) -> str:
+    """Map a redirect target inside the instance's path space onto the gateway.
 
     Handles absolute URLs (``http://127.0.0.1:8001/users/7``) and absolute
-    paths (``/users/7``). Targets outside the route's upstream path are left
+    paths (``/users/7``). Targets outside the instance's upstream path are left
     alone because the gateway has no public address for them.
     """
-    upstream_url = match.route.upstream_url
     upstream_path = httpx.URL(upstream_url).raw_path.decode("ascii").rstrip("/")
-    public_base = gateway_base_url.rstrip("/") + match.route.prefix
+    public_base = gateway_base_url.rstrip("/") + prefix
 
     def within(target: str, base: str) -> str | None:
         if target == base:
@@ -149,22 +171,41 @@ class UpstreamStreamingResponse(StreamingResponse):
     ``StreamingResponse`` skips its background task when the client
     disconnects mid-stream, so closing the upstream response there would leak
     pooled connections. Closing in ``finally`` covers success, client
-    disconnect and errors alike.
+    disconnect and errors alike, and is also where ``on_finish`` runs.
     """
 
-    def __init__(self, upstream: httpx.Response, headers: list[tuple[str, str]], route_name: str) -> None:
+    def __init__(
+        self,
+        upstream: httpx.Response,
+        headers: list[tuple[str, str]],
+        route_name: str,
+        on_finish: FinishCallback = _ignore_finish,
+        capture_limit: int = 0,
+    ) -> None:
         super().__init__(self._relay(upstream, route_name), status_code=upstream.status_code)
         self.raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers]
+        self.upstream_headers = headers  # before the gateway adds its own (rate limit, cache)
         self._upstream = upstream
+        self._on_finish = on_finish
+        self._capture_limit = capture_limit
+        self._captured: list[bytes] | None = [] if capture_limit > 0 else None
+        self._captured_size = 0
+        self._completed = False
 
-    @staticmethod
-    async def _relay(upstream: httpx.Response, route_name: str) -> AsyncIterator[bytes]:
+    async def _relay(self, upstream: httpx.Response, route_name: str) -> AsyncIterator[bytes]:
         try:
             # aiter_raw: bytes exactly as received (still gzip-encoded if the
             # upstream compressed them), matching the relayed Content-Encoding
             # and Content-Length headers.
             async for chunk in upstream.aiter_raw():
+                if self._captured is not None:
+                    self._captured_size += len(chunk)
+                    if self._captured_size <= self._capture_limit:
+                        self._captured.append(chunk)
+                    else:
+                        self._captured = None  # too large to cache: stop collecting
                 yield chunk
+            self._completed = True
         except httpx.TransportError:
             # Status and headers are already sent, so the only honest signal
             # left is to abort the connection; the client sees a truncated body.
@@ -176,6 +217,12 @@ class UpstreamStreamingResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             await self._upstream.aclose()
+            outcome = Outcome.OK if self._completed else Outcome.ABORTED
+            body = b"".join(self._captured) if self._completed and self._captured is not None else None
+            try:
+                await self._on_finish(outcome, body)
+            except Exception:  # bookkeeping must never break the response path
+                logger.exception("on_finish callback failed")
 
 
 class ReverseProxy:
@@ -191,10 +238,20 @@ class ReverseProxy:
         # whole exchange. A hard end-to-end deadline arrives with Brick 8.
         return httpx.Timeout(total, connect=connect, pool=connect)
 
-    async def forward(self, request: Request, match: RouteMatch, principal: Principal | None = None) -> Response:
+    async def forward(
+        self,
+        request: Request,
+        match: RouteMatch,
+        principal: Principal | None = None,
+        *,
+        instance_url: str | None = None,
+        on_finish: FinishCallback = _ignore_finish,
+        capture_limit: int = 0,
+    ) -> Response:
         route = match.route
+        instance_url = instance_url or route.instances[0].url
         query = request.scope.get("query_string", b"")
-        url = match.upstream_url + (f"?{query.decode('latin-1')}" if query else "")
+        url = match.url_for(instance_url) + (f"?{query.decode('latin-1')}" if query else "")
 
         # The request body is buffered (not streamed) so it has a known length
         # and can be re-sent by the retry policies of Brick 6. Request-size
@@ -213,26 +270,30 @@ class ReverseProxy:
             upstream = await self._client.send(upstream_request, stream=True)
         except httpx.PoolTimeout:
             logger.warning("Connection pool exhausted for '%s' (%s %s)", route.name, request.method, route.prefix)
+            await on_finish(Outcome.POOL_EXHAUSTED, None)
             return error_response(
                 status.HTTP_503_SERVICE_UNAVAILABLE, f"Gateway is at capacity for service '{route.name}'"
             )
         except httpx.TimeoutException as exc:
-            logger.warning("Upstream '%s' timed out (%s)", route.name, type(exc).__name__)
+            logger.warning("Upstream '%s' timed out at %s (%s)", route.name, instance_url, type(exc).__name__)
+            await on_finish(Outcome.TIMEOUT, None)
             return error_response(status.HTTP_504_GATEWAY_TIMEOUT, f"Service '{route.name}' did not respond in time")
         except httpx.ConnectError:
-            logger.warning("Upstream '%s' is unreachable at %s", route.name, route.upstream_url)
+            logger.warning("Upstream '%s' is unreachable at %s", route.name, instance_url)
+            await on_finish(Outcome.CONNECT_ERROR, None)
             return error_response(status.HTTP_502_BAD_GATEWAY, f"Service '{route.name}' is unavailable")
         except httpx.TransportError as exc:
             logger.warning("Upstream '%s' transport error (%s)", route.name, type(exc).__name__)
+            await on_finish(Outcome.PROTOCOL_ERROR, None)
             return error_response(status.HTTP_502_BAD_GATEWAY, f"Service '{route.name}' returned an invalid response")
 
         response_headers = _end_to_end(list(upstream.headers.multi_items()))
         gateway_base = str(request.base_url)
         response_headers = [
-            (k, rewrite_location(v, match, gateway_base) if k.lower() == "location" else v)
+            (k, rewrite_location(v, instance_url, route.prefix, gateway_base) if k.lower() == "location" else v)
             for k, v in response_headers
         ]
-        return UpstreamStreamingResponse(upstream, response_headers, route.name)
+        return UpstreamStreamingResponse(upstream, response_headers, route.name, on_finish, capture_limit)
 
 
 @cache

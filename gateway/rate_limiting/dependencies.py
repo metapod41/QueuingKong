@@ -32,6 +32,9 @@ async def enforce_rate_limit(
     ``get_optional_principal`` is cached per request by FastAPI, so endpoints
     that also depend on the current principal don't authenticate twice.
     """
+    from gateway.abuse.hooks import ensure_not_blocked  # local import: abuse builds on rate limiting
+
+    await ensure_not_blocked(request, principal)
     result = await get_rate_limits(request).check_request(principal, request_ip(request))
     if result is not None:
         response.headers.update(rate_limit_headers(result))

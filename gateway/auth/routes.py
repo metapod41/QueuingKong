@@ -16,6 +16,7 @@ from gateway.auth.schemas import (
     UserPublic,
 )
 from gateway.auth.service import AuthService
+from gateway.abuse.hooks import ensure_not_blocked
 from gateway.rate_limiting.dependencies import RateLimited, get_rate_limits, request_ip
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -26,6 +27,7 @@ Auth = Annotated[AuthService, Depends(get_auth_service)]
 @router.post("/register", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
 async def register(body: RegisterRequest, auth: Auth, request: Request) -> UserPublic:
     """Create an account with the ``user`` role (if self-registration is enabled)."""
+    await ensure_not_blocked(request)
     await get_rate_limits(request).check_registration(request_ip(request))
     user = await auth.register(body.username, body.password.get_secret_value())
     return UserPublic.from_record(user)
@@ -36,6 +38,7 @@ async def issue_token(body: Credentials, auth: Auth, response: Response, request
     """Exchange a username and password for a short-lived bearer token."""
     # Checked before the (deliberately slow) password hash, so a brute-force
     # attempt costs the attacker a 429 and the gateway almost nothing.
+    await ensure_not_blocked(request)
     await get_rate_limits(request).check_login(request_ip(request), body.username)
     issued = await auth.login(body.username, body.password.get_secret_value())
     # Tokens are credentials: no proxy or browser may cache this response (RFC 6749 5.1).
