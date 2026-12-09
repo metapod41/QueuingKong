@@ -7,13 +7,34 @@ registered prefix owns the path, which keeps the gateway's own routing intact:
 still get the standard 404, instead of everything being swallowed by the proxy.
 """
 
+import time
+from datetime import UTC, datetime
 from urllib.parse import quote, unquote
 
 from fastapi import HTTPException, Request, status
 from starlette.routing import BaseRoute, Match, NoMatchFound
 from starlette.types import Receive, Scope, Send
 
+from gateway.abuse.detector import ClientBlocked
+from gateway.rate_limiting.service import RateLimiterUnavailable, RateLimitExceeded
 from gateway.routing.registry import RouteMatch, ServiceRegistry
+from gateway.storage import DATABASE_UNAVAILABLE
+from gateway.usage.recorder import UsageRecord
+
+
+def status_for(exc: Exception) -> int:
+    """The status code the exception handlers will turn ``exc`` into.
+
+    Must mirror the registered handlers exactly, or usage history records a
+    different status than the client received (a database outage once showed
+    up as 500s here while clients correctly got 503).
+    """
+    if isinstance(exc, (RateLimitExceeded, ClientBlocked)):
+        return 429
+    if isinstance(exc, (RateLimiterUnavailable, *DATABASE_UNAVAILABLE)):
+        return 503
+    code = getattr(exc, "status_code", 500)  # HTTPException, AuthError subclasses
+    return code if isinstance(code, int) and 100 <= code <= 599 else 500
 
 
 def raw_request_path(scope: Scope) -> str:
@@ -65,8 +86,31 @@ class ProxyRoute(BaseRoute):
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Gateway is not ready")
 
         # Authentication, limits, caching and load balancing: see pipeline.py.
-        response = await state.pipeline.handle(Request(scope, receive), route_match, proxy)
-        await response(scope, receive, send)
+        request = Request(scope, receive)
+        started = time.perf_counter()
+        status_code = 500
+        try:
+            response = await state.pipeline.handle(request, route_match, proxy)
+            status_code = response.status_code
+            await response(scope, receive, send)
+        except Exception as exc:
+            status_code = status_for(exc)
+            raise
+        finally:
+            principal = getattr(request.state, "principal", None)
+            state.usage.record(
+                UsageRecord(
+                    occurred_at=datetime.now(UTC),
+                    route_name=route_match.route.name,
+                    method=request.method,
+                    path=raw_request_path(scope)[:512],  # never the query string
+                    status_code=status_code,
+                    duration_ms=round((time.perf_counter() - started) * 1000),
+                    user_id=principal.user_id if principal else None,
+                    api_key_id=principal.api_key_id if principal else None,
+                    client_ip=getattr(request.state, "client_ip", None),
+                )
+            )
 
     def url_path_for(self, name: str, /, **path_params: object):  # noqa: ANN201
         raise NoMatchFound(name, path_params)

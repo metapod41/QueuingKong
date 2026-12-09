@@ -27,7 +27,7 @@ bearer_scheme = HTTPBearer(auto_error=False, description="JWT from POST /auth/to
 api_key_scheme = APIKeyHeader(name="X-API-Key", auto_error=False, description="Key from POST /auth/api-keys")
 
 
-def authenticate_headers(auth: AuthService, headers: Headers) -> Principal | None:
+async def authenticate_headers(auth: AuthService, headers: Headers) -> Principal | None:
     """Return the caller's identity, None if no credentials were sent, or raise."""
     authorizations = headers.getlist("authorization")
     api_keys = headers.getlist("x-api-key")
@@ -36,14 +36,14 @@ def authenticate_headers(auth: AuthService, headers: Headers) -> Principal | Non
         # Two credentials could identify two different users; refuse to guess.
         raise AuthenticationError("Send exactly one credential: a bearer token or an API key")
     if api_keys:
-        return auth.authenticate_api_key(api_keys[0].strip())
+        return await auth.authenticate_api_key(api_keys[0].strip())
     if not authorizations:
         return None
 
     scheme, _, token = authorizations[0].partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
         raise AuthenticationError("Authorization header must be 'Bearer <token>'")
-    return auth.authenticate_token(token.strip())
+    return await auth.authenticate_token(token.strip())
 
 
 def get_auth_service(request: Request) -> AuthService:
@@ -55,7 +55,7 @@ async def get_optional_principal(
     _bearer: Annotated[object, Security(bearer_scheme)] = None,
     _api_key: Annotated[object, Security(api_key_scheme)] = None,
 ) -> Principal | None:
-    return authenticate_headers(get_auth_service(request), request.headers)
+    return await authenticate_headers(get_auth_service(request), request.headers)
 
 
 async def get_current_principal(

@@ -5,6 +5,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
+Brick 7: PostgreSQL and database engineering.
+
+### Added
+- `database/` package: SQLAlchemy 2 async ORM models (`users`, `user_roles`, `api_keys`, `service_routes`, `gateway_config`, `api_usage`) with named constraints, foreign keys (CASCADE and SET NULL), CHECK constraints and indexes; UTC-aware timestamp and JSON/JSONB types portable to SQLite; async engine with tuned pool, `statement_timeout` and `application_name`; session factory.
+- Alembic migrations (`0001` initial schema), `python -m database.migrate`, and a startup check that refuses to run on an out-of-date schema.
+- Async repository interfaces with in-memory and PostgreSQL implementations for users and API keys; transactional, lock-ordered last-admin protection that is safe under concurrency.
+- Route store (in-memory and SQL) as the registry's source of truth; seeding from `GATEWAY_SERVICES` on first start only; `RegistrySynchronizer` propagates changes between gateway instances via a revision number.
+- API usage recording: one row per proxied request (including 401/403/429/503), batched in the background, bounded buffer, flushed at shutdown; no query strings stored.
+- Per-process TTL cache for user and API-key lookups; `last_used_at` written at most once a minute.
+- Database readiness check; database outages answered with 503 and `Retry-After`.
+- Settings: `GATEWAY_DATABASE_*`, `GATEWAY_AUTH_CACHE_SECONDS`, `GATEWAY_REGISTRY_SYNC_INTERVAL_SECONDS`, `GATEWAY_USAGE_*`. A database URL is required in staging and production.
+- About 100 tests: repository contracts on in-memory, SQLite and PostgreSQL; migrations upgrade/downgrade and drift check; constraints and cascades; restart survival; multi-instance sync; cache staleness; usage recording; concurrent demotions and sign-ups on PostgreSQL.
+
+### Changed
+- The auth service and credential parsing are async (repositories may do I/O).
+- In-memory repositories return copies, behaving like a database.
+- Admin service endpoints write through the route store, then reload the registry.
+- A route survives a round trip through its own JSON (a GET result can be PUT back).
+
+### Fixed
+- Concurrent demotions could remove every admin (READ COMMITTED snapshot; found by a PostgreSQL test).
+- Usage history recorded database outages as 500 while clients received 503.
+
 ## [0.6.0] - 2026-12-09
 
 Brick 6: circuit breakers and fault tolerance.

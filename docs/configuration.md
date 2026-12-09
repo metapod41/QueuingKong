@@ -82,6 +82,8 @@ GATEWAY_SERVICES='[{"name":"user-service","prefix":"/api/users","upstream_url":"
 
 Setting `GATEWAY_SERVICES` **replaces** the default list. Include every route you want.
 
+With a database, `GATEWAY_SERVICES` only **seeds an empty registry** on first start; after that the database is the source of truth and changes go through `/admin/services`.
+
 ## Authentication settings
 
 | Variable | Type | Default | Description |
@@ -102,6 +104,33 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
 Blank values (`GATEWAY_JWT_SECRET_KEY=`) count as unset. Validation errors never print the offending values, so a misconfigured secret doesn't leak into startup logs.
+
+## Database settings
+
+| Variable | Default | Description |
+|---|---|---|
+| `GATEWAY_DATABASE_URL` | unset | `postgresql+asyncpg://user:password@host:5432/db`. **Required** in staging and production; unset means in-memory storage (development and testing only). Only driver, host, port and database name are ever logged. |
+| `GATEWAY_DATABASE_POOL_SIZE` | `10` | Pooled connections per gateway process |
+| `GATEWAY_DATABASE_MAX_OVERFLOW` | `10` | Extra connections allowed under bursts. Keep (size + overflow) x gateway instances well below PostgreSQL's `max_connections`. |
+| `GATEWAY_DATABASE_POOL_TIMEOUT_SECONDS` | `5` | Wait for a free connection (also the TCP connect timeout) |
+| `GATEWAY_DATABASE_STATEMENT_TIMEOUT_MS` | `5000` | PostgreSQL cancels statements running longer |
+| `GATEWAY_AUTH_CACHE_SECONDS` | `5` | Per-process cache of user and API-key lookups; changes made on other instances apply within this time. `0` disables the cache. |
+| `GATEWAY_REGISTRY_SYNC_INTERVAL_SECONDS` | `5` | How often each gateway checks for registry changes |
+| `GATEWAY_USAGE_RECORDING_ENABLED` | `true` | Record one usage row per proxied request |
+| `GATEWAY_USAGE_FLUSH_INTERVAL_SECONDS` | `2` | Batch insert interval |
+| `GATEWAY_USAGE_BATCH_SIZE` | `500` | Rows per insert (a full batch also triggers an early flush) |
+| `GATEWAY_USAGE_BUFFER_LIMIT` | `10000` | Rows kept in memory while the database is unreachable; beyond this, the oldest are dropped (and counted) |
+
+Set up a database:
+
+```bash
+docker run -d --name qk-postgres -e POSTGRES_USER=queuingkong -e POSTGRES_PASSWORD=<password> \
+  -e POSTGRES_DB=queuingkong -p 127.0.0.1:5432:5432 postgres:17-alpine
+export GATEWAY_DATABASE_URL=postgresql+asyncpg://queuingkong:<password>@127.0.0.1:5432/queuingkong
+alembic upgrade head          # or: python -m database.migrate
+```
+
+The gateway refuses to start against a database that isn't at the expected schema revision.
 
 ## Redis settings
 

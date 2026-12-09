@@ -61,6 +61,11 @@ class ServiceRegistry:
         self._routes[route.name] = route
         return route
 
+    def replace_all(self, routes: list[ServiceRoute]) -> None:
+        """Swap in a complete new route set (validated first; atomic on the event loop)."""
+        fresh = ServiceRegistry(routes)
+        self._routes = fresh._routes
+
     def deregister(self, name: str) -> ServiceRoute:
         try:
             return self._routes.pop(name)

@@ -44,6 +44,7 @@ def test_environment_variables_override_defaults(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("GATEWAY_ENVIRONMENT", "staging")
     monkeypatch.setenv("GATEWAY_RELOAD", "true")
     monkeypatch.setenv("GATEWAY_JWT_SECRET_KEY", "s" * 32)  # required outside development/testing
+    monkeypatch.setenv("GATEWAY_DATABASE_URL", "postgresql+asyncpg://u:p@db/qk")  # likewise
 
     settings = GatewaySettings(_env_file=None)
 
@@ -97,9 +98,9 @@ def test_invalid_values_fail_fast(monkeypatch: pytest.MonkeyPatch, variable: str
 
 
 def test_is_production() -> None:
-    secret = "s" * 32
-    assert GatewaySettings(_env_file=None, environment="production", jwt_secret_key=secret).is_production
-    assert not GatewaySettings(_env_file=None, environment="staging", jwt_secret_key=secret).is_production
+    secret, db = "s" * 32, "postgresql+asyncpg://u:p@db/qk"
+    assert GatewaySettings(_env_file=None, environment="production", jwt_secret_key=secret, database_url=db).is_production
+    assert not GatewaySettings(_env_file=None, environment="staging", jwt_secret_key=secret, database_url=db).is_production
 
 
 def test_gateway_has_default_routes_for_the_three_services() -> None:

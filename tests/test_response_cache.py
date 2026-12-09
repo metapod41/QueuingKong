@@ -271,7 +271,7 @@ def test_admin_invalidation_and_route_replacement(make_gateway, counting) -> Non
     assert client.delete("/admin/cache/unknown").status_code == 404
 
     client.get("/api/catalog")  # cached again
-    replacement = CACHED.model_dump(mode="json") | {"upstream_url": "http://cat-v2:9000", "instances": []}
+    replacement = CACHED.model_dump(mode="json") | {"upstream_url": None, "instances": [{"url": "http://cat-v2:9000"}]}
     assert client.put("/admin/services/catalog", json=replacement).status_code == 200
     assert client.get("/api/catalog").headers["x-cache"] == "MISS"  # nothing from the old upstream
 

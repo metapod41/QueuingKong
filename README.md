@@ -9,7 +9,7 @@ QueuingKong combines two systems:
 
 The core gateway and queue logic (routing, rate limiting, load balancing, circuit breaking, queueing, scheduling, worker coordination) is implemented in this repository rather than delegated to existing frameworks. FastAPI, Redis, PostgreSQL, Docker and Prometheus are used as supporting infrastructure.
 
-> **Status:** Brick 6 of 20 (fault tolerance). Phase 1 is complete: the gateway authenticates callers, enforces RBAC and Redis-backed rate limits, load-balances across healthy instances, caches responses and blocks abusive clients. It now also protects itself and its callers from failures: circuit breakers per service and around Redis, safe retries with backoff and budgets, request deadlines, and stale-cache or static fallbacks. PostgreSQL persistence arrives in Brick 7. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
+> **Status:** Brick 7 of 20 (PostgreSQL persistence). The gateway authenticates callers, enforces RBAC and Redis-backed rate limits, load-balances across healthy instances, caches responses, blocks abusive clients and tolerates failures. Users, API keys, the service registry and API usage history now live in PostgreSQL (SQLAlchemy 2 async + Alembic), shared by every gateway instance and kept across restarts. Async concurrency controls arrive in Brick 8. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
 
 ## Architecture (current)
 
@@ -34,6 +34,7 @@ Each application is a separate FastAPI process with its own port and configurati
 ## Requirements
 
 - Python 3.11 or newer
+- PostgreSQL 15+ for persistent users, keys, routes and usage, e.g. `docker run -d --name qk-postgres -e POSTGRES_USER=queuingkong -e POSTGRES_PASSWORD=<password> -e POSTGRES_DB=queuingkong -p 127.0.0.1:5432:5432 postgres:17-alpine`, then `alembic upgrade head`. Without `GATEWAY_DATABASE_URL` the gateway uses in-memory storage (development only).
 - Redis 7+ for rate limiting, e.g. `docker run -d --name qk-redis -p 127.0.0.1:6379:6379 redis:7.4-alpine`. Without Redis the gateway still runs, but with limits off (fail-open). PostgreSQL arrives in Brick 7.
 
 ## Quick start
@@ -95,6 +96,7 @@ Interactive API docs are at `/docs` on each application (disabled when `*_ENVIRO
 pytest                    # all tests
 pytest -m "not integration"  # skip the test that launches real server processes
 pytest -m redis              # algorithm tests against a real Redis (skipped if none is running)
+pytest -m postgres           # repository, migration and persistence tests on real PostgreSQL
 ```
 
 ## Project layout
@@ -115,7 +117,9 @@ QueuingKong/
 │   ├── caching/             #   Redis response cache with versioned invalidation
 │   ├── abuse/               #   Strike-based temporary blocking
 │   ├── resilience/          #   Circuit breakers, retry policy, Redis guard
+│   ├── usage/               #   Batched API usage recording
 │   └── routing/             #   Registry, proxy route, request pipeline, reverse proxy, admin API
+├── database/                # ORM models, engine/sessions, Alembic migrations
 ├── services/
 │   ├── user_service/        # Users (port 8001)
 │   ├── product_service/     # Product catalogue (port 8002)
@@ -143,6 +147,6 @@ QueuingKong/
 | Phase | Bricks |
 |---|---|
 | 1. Backend foundation & gateway | ✅ 1 Foundation · ✅ 2 Reverse proxy · ✅ 3 Auth · ✅ 4 Rate limiting · ✅ 5 Load balancing |
-| 2. Reliability | ✅ 6 Circuit breaker · 7 PostgreSQL · 8 Concurrency · 9 Analytics & logging |
+| 2. Reliability | ✅ 6 Circuit breaker · ✅ 7 PostgreSQL · 8 Concurrency · 9 Analytics & logging |
 | 3. Job queue & workers | 10 Message queue · 11 Queue engine · 12 Workers · 13 Retries & DLQ · 14 Scheduling · 15 Reliability |
 | 4. Production | 16 Docker · 17 Monitoring · 18 Testing & performance · 19 Security · 20 Deployment |

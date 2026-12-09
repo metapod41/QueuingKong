@@ -86,7 +86,7 @@ def test_api_key_works_through_the_proxy(anon: TestClient, recorder) -> None:
 
 def test_verified_identity_is_forwarded(anon: TestClient, recorder) -> None:
     anon.get("/api/users", headers=user_headers(anon))
-    alice = anon.app.state.auth.users.get_by_username("alice")
+    alice = anon.portal.call(anon.app.state.auth.users.get_by_username, "alice")
 
     headers = recorder.last.headers
     assert headers["x-user-id"] == str(alice.id)
@@ -141,7 +141,7 @@ def test_end_to_end_with_real_services(proxied_gateway: TestClient) -> None:
 @pytest.mark.parametrize("environment", ["staging", "production"])
 def test_jwt_secret_is_required_outside_development(environment: str) -> None:
     with pytest.raises(ValidationError, match="jwt_secret_key is required"):
-        GatewaySettings(_env_file=None, environment=environment)
+        GatewaySettings(_env_file=None, environment=environment, database_url="postgresql+asyncpg://u:p@db/qk")
 
 
 @pytest.mark.parametrize(("algorithm", "minimum"), [("HS256", 32), ("HS384", 48), ("HS512", 64)])
@@ -169,20 +169,20 @@ def test_development_without_secret_uses_ephemeral_key(make_gateway) -> None:
 def test_bootstrap_admin_is_created_once_and_never_overwritten() -> None:
     app = build_test_gateway()
     with TestClient(app) as client:
-        admin = app.state.auth.users.get_by_username(ADMIN_USERNAME)
+        admin = client.portal.call(app.state.auth.users.get_by_username, ADMIN_USERNAME)
         original_hash = admin.password_hash
         assert login(client, ADMIN_USERNAME, ADMIN_PASSWORD)
 
     # Second startup of the same app (same store): the account is left alone.
-    with TestClient(app):
-        assert app.state.auth.users.get_by_username(ADMIN_USERNAME).password_hash == original_hash
-        assert len(app.state.auth.users.list()) == 1
+    with TestClient(app) as client:
+        assert client.portal.call(app.state.auth.users.get_by_username, ADMIN_USERNAME).password_hash == original_hash
+        assert len(client.portal.call(app.state.auth.users.list)) == 1
 
 
 def test_no_bootstrap_means_no_accounts() -> None:
     app = build_test_gateway(bootstrap_admin_username=None, bootstrap_admin_password=None)
-    with TestClient(app):
-        assert app.state.auth.users.list() == []
+    with TestClient(app) as client:
+        assert client.portal.call(app.state.auth.users.list) == []
 
 
 # --- Concurrency --------------------------------------------------------------------------------
@@ -201,7 +201,7 @@ async def test_concurrent_registrations_of_one_username_create_exactly_one_accou
         )
 
     assert sorted(r.status_code for r in responses) == [201] + [409] * 9
-    assert [u.username for u in app.state.auth.users.list()] == ["racer"]
+    assert [u.username for u in await app.state.auth.users.list()] == ["racer"]
 
 
 def test_settings_helper_is_valid() -> None:

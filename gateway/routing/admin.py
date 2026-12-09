@@ -1,5 +1,9 @@
 """Admin API for registering services at runtime.
 
+Changes are written to the route store (PostgreSQL in production) in one
+transaction, then this gateway's registry is reloaded from it; other gateway
+instances pick the change up through their registry synchronizer.
+
 Every endpoint requires the ``admin`` role: whoever controls the registry
 controls where all traffic goes.
 """
@@ -55,11 +59,13 @@ async def get_service(name: str, registry: Registry) -> ServiceRoute:
 
 
 @router.post("", response_model=ServiceRoute, status_code=status.HTTP_201_CREATED, summary="Register a service")
-async def register_service(route: ServiceRoute, registry: Registry) -> ServiceRoute:
+async def register_service(route: ServiceRoute, request: Request) -> ServiceRoute:
     try:
-        return registry.register(route)
+        await request.app.state.route_store.create(route)  # the database decides conflicts
     except RouteConflictError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    await request.app.state.registry_sync.reload()
+    return route
 
 
 @router.get("/{name}/instances", response_model=list[InstanceStatus], summary="Instance health and load")
@@ -71,23 +77,25 @@ async def service_instances(name: str, registry: Registry, request: Request) -> 
 
 
 @router.put("/{name}", response_model=ServiceRoute, summary="Create or replace a service")
-async def replace_service(name: str, route: ServiceRoute, registry: Registry, request: Request) -> ServiceRoute:
+async def replace_service(name: str, route: ServiceRoute, request: Request) -> ServiceRoute:
     if route.name != name:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Body name must match the URL")
     try:
-        registered = registry.register(route, replace=True)
+        await request.app.state.route_store.put(route)
     except RouteConflictError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    await request.app.state.registry_sync.reload()
     # Responses cached from the old definition (other upstream, other policy) are now suspect.
     await request.app.state.cache.invalidate(name)
-    return registered
+    return route
 
 
 @router.delete("/{name}", status_code=status.HTTP_204_NO_CONTENT, summary="Deregister a service")
-async def deregister_service(name: str, registry: Registry, request: Request) -> Response:
+async def deregister_service(name: str, request: Request) -> Response:
     try:
-        registry.deregister(name)
+        await request.app.state.route_store.delete(name)
     except RouteNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    await request.app.state.registry_sync.reload()
     await request.app.state.cache.invalidate(name)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

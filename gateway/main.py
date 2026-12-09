@@ -22,7 +22,7 @@ from core.server import run_server
 from gateway.auth.admin_users import router as admin_users_router
 from gateway.auth.errors import register_auth_exception_handlers
 from gateway.auth.passwords import PasswordService
-from gateway.auth.repository import InMemoryApiKeyRepository, InMemoryUserRepository
+from gateway.auth.repository import ApiKeyRepository, UserRepository
 from gateway.auth.routes import router as auth_router
 from gateway.auth.service import AuthService
 from gateway.auth.tokens import TokenService
@@ -43,7 +43,12 @@ from gateway.routing.proxy import ReverseProxy, create_upstream_client
 from gateway.routing.pipeline import ProxyPipeline
 from gateway.routing.registry import ServiceRegistry
 from gateway.routing.route import ProxyRoute
+from gateway.routing.store import RegistrySynchronizer
+from gateway.storage import Storage, build_storage, register_database_handlers
 from gateway.traffic_admin import router as traffic_admin_router
+from gateway.usage.recorder import UsageRecorder
+from database.engine import database_is_available, ensure_schema_is_current
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 logger = logging.getLogger(__name__)
 
@@ -58,10 +63,15 @@ def _jwt_secret(settings: GatewaySettings) -> str:
     return secrets.token_urlsafe(48)
 
 
-def build_auth_service(settings: GatewaySettings, password_hasher: Argon2Hasher | None = None) -> AuthService:
+def build_auth_service(
+    settings: GatewaySettings,
+    users: UserRepository,
+    api_keys: ApiKeyRepository,
+    password_hasher: Argon2Hasher | None = None,
+) -> AuthService:
     return AuthService(
-        users=InMemoryUserRepository(),
-        api_keys=InMemoryApiKeyRepository(),
+        users=users,
+        api_keys=api_keys,
         passwords=PasswordService(password_hasher),
         tokens=TokenService(
             _jwt_secret(settings),
@@ -71,6 +81,7 @@ def build_auth_service(settings: GatewaySettings, password_hasher: Argon2Hasher 
             ttl=timedelta(minutes=settings.access_token_ttl_minutes),
         ),
         allow_self_registration=settings.allow_self_registration,
+        cache_seconds=settings.auth_cache_seconds,
     )
 
 
@@ -99,16 +110,28 @@ def build_app(
     password_hasher: Argon2Hasher | None = None,
     redis_client: Redis | None = None,
     clock: Callable[[], float] | None = None,
+    database_engine: AsyncEngine | None = None,
 ) -> FastAPI:
     """Build the gateway.
 
     Test hooks: ``upstream_transport`` routes upstream traffic to in-process
     apps or mocks; ``password_hasher`` allows cheap Argon2 parameters;
-    ``redis_client`` and ``clock`` allow a fake Redis and controllable time.
+    ``redis_client`` and ``clock`` allow a fake Redis and controllable time;
+    ``database_engine`` injects a database (otherwise GATEWAY_DATABASE_URL decides).
     """
     settings = settings or get_settings()
+    # The configured routes validate (and serve) until the store has been loaded at startup.
     registry = ServiceRegistry(settings.services)
-    auth = build_auth_service(settings, password_hasher)
+    storage: Storage = build_storage(settings, database_engine)
+    auth = build_auth_service(settings, storage.users, storage.api_keys, password_hasher)
+    registry_sync = RegistrySynchronizer(storage.routes, registry, settings.registry_sync_interval_seconds)
+    usage = UsageRecorder(
+        storage.usage,
+        flush_interval=settings.usage_flush_interval_seconds,
+        batch_size=settings.usage_batch_size,
+        buffer_limit=settings.usage_buffer_limit,
+        enabled=settings.usage_recording_enabled,
+    )
     owns_redis = redis_client is None
     redis = redis_client or create_redis_client(
         settings.redis_url,
@@ -176,6 +199,15 @@ def build_app(
 
     @asynccontextmanager
     async def resources(app: FastAPI) -> AsyncIterator[None]:
+        if storage.engine is not None:
+            await ensure_schema_is_current(storage.engine)  # fail fast on an unmigrated database
+            logger.info("Storage: PostgreSQL at %s", storage.description)
+        if await storage.routes.seed_if_empty(list(settings.services)):
+            logger.info("Seeded the service registry from GATEWAY_SERVICES")
+        await registry_sync.reload()  # from here on, the store is the source of truth
+        if storage.engine is not None:
+            registry_sync.start()
+        usage.start()
         if settings.rate_limit_enabled:
             where = describe_redis_url(settings.redis_url) if owns_redis else "injected client"
             if await redis_is_available(redis):
@@ -211,28 +243,34 @@ def build_app(
                 if checker is not None:
                     await checker.stop()
                 app.state.proxy = None
+                await usage.stop()  # flushes buffered usage records
+                await registry_sync.stop()
                 if owns_redis:
                     await redis.aclose()
+                if storage.owns_engine:
+                    await storage.engine.dispose()
 
     # Redis is a hard dependency only when the limiter fails closed. When it
     # fails open, a Redis outage degrades rate limiting but the gateway still
     # serves traffic, so it must not be taken out of rotation.
-    readiness = (
-        {"redis": partial(redis_is_available, redis)}
-        if settings.rate_limit_enabled and not settings.rate_limit_fail_open
-        else None
-    )
+    readiness = {}
+    if settings.rate_limit_enabled and not settings.rate_limit_fail_open:
+        readiness["redis"] = partial(redis_is_available, redis)
+    if storage.engine is not None:
+        # Users and keys live in the database: without it nobody can authenticate.
+        readiness["database"] = partial(database_is_available, storage.engine)
     app = create_app(
         settings,
         title="QueuingKong API Gateway",
         description="Central entry point for QueuingKong backend services.",
         routers=[router, auth_router, admin_users_router, admin_router, traffic_admin_router],
-        readiness_checks=readiness,
+        readiness_checks=readiness or None,
         resources=resources,
     )
     register_auth_exception_handlers(app)
     register_rate_limit_handlers(app)
     register_abuse_hooks(app)  # after the handlers it wraps
+    register_database_handlers(app)
     app.state.service_registry = registry
     app.state.auth = auth
     app.state.redis = redis
@@ -242,6 +280,10 @@ def build_app(
     app.state.abuse = abuse
     app.state.pipeline = pipeline
     app.state.resilience = resilience
+    app.state.storage = storage
+    app.state.route_store = storage.routes
+    app.state.registry_sync = registry_sync
+    app.state.usage = usage
     app.state.proxy = None
     # Appended last: the gateway's own endpoints are matched first.
     app.router.routes.append(ProxyRoute(registry))

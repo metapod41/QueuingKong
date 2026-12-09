@@ -174,13 +174,22 @@ class ServiceRoute(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _single_url_is_one_instance(cls, data: object) -> object:
-        """``upstream_url`` is shorthand for ``instances=[{"url": upstream_url}]``."""
+        """``upstream_url`` is shorthand for ``instances=[{"url": upstream_url}]``.
+
+        Both may be present when they agree, which is exactly what a serialised
+        route contains: a route must survive a round trip through its own JSON
+        (database storage, or GET then PUT through the admin API).
+        """
         if isinstance(data, dict):
-            has_url, has_instances = bool(data.get("upstream_url")), bool(data.get("instances"))
-            if has_url == has_instances:
-                raise ValueError("give exactly one of upstream_url or instances")
-            if has_url:
-                data = {**data, "instances": [{"url": data["upstream_url"]}]}
+            url, instances = data.get("upstream_url"), data.get("instances")
+            if not url and not instances:
+                raise ValueError("give upstream_url or instances")
+            if url and instances:
+                listed = [i.get("url") if isinstance(i, dict) else getattr(i, "url", None) for i in instances]
+                if len(listed) != 1 or str(listed[0]).rstrip("/") != str(url).rstrip("/"):
+                    raise ValueError("give exactly one of upstream_url or instances")
+            elif url:
+                data = {**data, "instances": [{"url": url}]}
         return data
 
     @model_validator(mode="after")

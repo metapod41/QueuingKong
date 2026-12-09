@@ -5,6 +5,7 @@ Every fixture builds a fresh application with explicit settings and
 never share in-memory state with each other.
 """
 
+import contextlib
 import os
 import socket
 from collections.abc import Callable, Iterator
@@ -74,6 +75,7 @@ def build_test_gateway(
     *,
     redis_client=None,
     clock=None,
+    database_engine=None,
     **overrides,
 ) -> FastAPI:
     return build_gateway(
@@ -82,6 +84,7 @@ def build_test_gateway(
         password_hasher=FAST_HASHER,
         redis_client=redis_client or fake_redis(),
         clock=clock,
+        database_engine=database_engine,
     )
 
 
@@ -278,3 +281,76 @@ async def redis(request):
     client = Redis.from_url(REAL_REDIS_URL)
     yield client
     await client.aclose()
+
+
+# --- SQLite or real PostgreSQL --------------------------------------------------------
+# Tests using `db_engine` run against SQLite and, when reachable, PostgreSQL
+# (marked `postgres`). Every test gets an empty schema built by the real Alembic
+# migrations, so the migrations themselves are exercised on both databases.
+
+POSTGRES_ADMIN_URL = os.environ.get(
+    "QK_TEST_POSTGRES_URL", "postgresql+asyncpg://queuingkong:dev-only-password@127.0.0.1:5432/queuingkong"
+)
+POSTGRES_TEST_DB = "queuingkong_test"
+
+
+def _postgres_reachable() -> bool:
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(POSTGRES_ADMIN_URL)
+    try:
+        with socket.create_connection((parts.hostname, parts.port or 5432), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+POSTGRES = _postgres_reachable()
+
+
+async def _ensure_postgres_test_database() -> str:
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    admin = create_async_engine(POSTGRES_ADMIN_URL, isolation_level="AUTOCOMMIT")
+    async with admin.connect() as connection:
+        exists = await connection.scalar(text("SELECT 1 FROM pg_database WHERE datname = :n"), {"n": POSTGRES_TEST_DB})
+        if not exists:
+            await connection.execute(text(f'CREATE DATABASE "{POSTGRES_TEST_DB}"'))
+    await admin.dispose()
+    return POSTGRES_ADMIN_URL.rsplit("/", 1)[0] + "/" + POSTGRES_TEST_DB
+
+
+@contextlib.asynccontextmanager
+async def migrated_engine(kind: str, tmp_path):
+    """An engine on an empty schema built by the real migrations; cleaned up afterwards."""
+    from database.engine import create_database_engine
+    from database.migrate import downgrade, upgrade
+
+    if kind == "sqlite":
+        engine = create_database_engine(f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
+    else:
+        if not POSTGRES:
+            pytest.skip("no PostgreSQL reachable")
+        engine = create_database_engine(await _ensure_postgres_test_database())
+        await downgrade(engine)  # start clean even if a previous run was interrupted
+    await upgrade(engine)
+    try:
+        yield engine
+    finally:
+        if kind == "postgres":
+            await downgrade(engine)
+        await engine.dispose()
+
+
+@pytest.fixture(params=["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)])
+async def db_engine(request, tmp_path):
+    async with migrated_engine(request.param, tmp_path) as engine:
+        yield engine
+
+
+@pytest.fixture
+async def pg_engine(tmp_path):
+    """PostgreSQL only (row locks, real concurrency)."""
+    async with migrated_engine("postgres", tmp_path) as engine:
+        yield engine

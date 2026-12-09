@@ -48,7 +48,7 @@ async def issue_token(body: Credentials, auth: Auth, response: Response, request
 
 @router.get("/me", response_model=MeResponse, dependencies=[RateLimited])
 async def me(principal: CurrentPrincipal, auth: Auth) -> MeResponse:
-    user = auth.users.get(principal.user_id)
+    user = await auth.get_user(principal.user_id)
     base = UserPublic.from_record(user)
     return MeResponse(
         **base.model_dump(),
@@ -61,7 +61,7 @@ async def me(principal: CurrentPrincipal, auth: Auth) -> MeResponse:
 @router.post("/api-keys", response_model=ApiKeyCreated, status_code=status.HTTP_201_CREATED, dependencies=[RateLimited])
 async def create_api_key(body: ApiKeyCreate, principal: CurrentPrincipal, auth: Auth, response: Response) -> ApiKeyCreated:
     """Create a key for the calling user. The full key is returned only in this response."""
-    record, plaintext = auth.create_api_key(
+    record, plaintext = await auth.create_api_key(
         principal,
         name=body.name,
         roles=frozenset(body.roles) if body.roles else None,
@@ -73,11 +73,11 @@ async def create_api_key(body: ApiKeyCreate, principal: CurrentPrincipal, auth: 
 
 @router.get("/api-keys", response_model=list[ApiKeyInfo], dependencies=[RateLimited])
 async def list_api_keys(principal: CurrentPrincipal, auth: Auth) -> list[ApiKeyInfo]:
-    return [ApiKeyInfo.from_record(key) for key in auth.list_api_keys(principal)]
+    return [ApiKeyInfo.from_record(key) for key in await auth.list_api_keys(principal)]
 
 
 @router.delete("/api-keys/{key_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[RateLimited])
 async def revoke_api_key(key_id: str, principal: CurrentPrincipal, auth: Auth) -> Response:
     """Revoke one of your keys (admins may revoke anyone's). Idempotent."""
-    auth.revoke_api_key(principal, key_id)
+    await auth.revoke_api_key(principal, key_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

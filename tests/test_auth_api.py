@@ -120,7 +120,7 @@ def test_bad_authorization_headers_give_401_invalid_token(gw: TestClient, author
 
 def test_expired_token_is_rejected(gw: TestClient) -> None:
     register_and_login(gw)
-    user = gw.app.state.auth.users.get_by_username("alice")
+    user = gw.portal.call(gw.app.state.auth.users.get_by_username, "alice")
     expired = TokenService(
         TEST_JWT_SECRET, algorithm="HS256", issuer="queuingkong-gateway", audience="queuingkong",
         ttl=timedelta(seconds=-60),
@@ -247,8 +247,8 @@ def test_admin_can_revoke_any_key(gw: TestClient) -> None:
 
 def test_expired_key_stops_working(gw: TestClient) -> None:
     created = create_key(gw, register_and_login(gw), expires_in_days=1)
-    record = gw.app.state.auth.api_keys.get(created["key_id"])
-    record.expires_at = utc_now() - timedelta(seconds=1)
+    # Jump the service's clock two days ahead instead of editing stored data.
+    gw.app.state.auth.now = lambda: utc_now() + timedelta(days=2)
 
     assert gw.get("/auth/me", headers={"X-API-Key": created["api_key"]}).status_code == 401
 

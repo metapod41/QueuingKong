@@ -88,8 +88,10 @@ class ProxyPipeline:
         ip_subject = f"ip:{ip_bucket(ip)}"
 
         # 2-5: who is calling, may they, and are they within budget?
+        request.state.client_ip = ip_bucket(ip)  # for usage records
         await self.abuse.ensure_allowed(ip_subject)
-        principal = authenticate_headers(self.auth, request.headers)
+        principal = await authenticate_headers(self.auth, request.headers)
+        request.state.principal = principal
         if principal is not None:
             await self.abuse.ensure_allowed(identity_key(principal, ip)[1])
         limit = await self.rate_limits.check_request(principal, ip)

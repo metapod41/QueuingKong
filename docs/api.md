@@ -52,7 +52,7 @@ Proxied requests get exactly the service's responses (status, headers, body), do
 | `429` | Rate limit exceeded, or the client is temporarily blocked after repeated violations. Includes `Retry-After` |
 | `404` | No registered prefix matches the path |
 | `502` | Every attempt failed to reach an instance, or got a malformed response (after any retries) |
-| `503` | The service's circuit breaker is open ("temporarily unavailable", `Retry-After` = time until the next probe), the service is at its concurrency cap (`Retry-After: 1`), it has no healthy instances (`Retry-After: 5`), the gateway's connection pool is exhausted, or the gateway is still starting |
+| `503` | The gateway's database is unreachable (`Service temporarily unavailable`, `Retry-After: 5`), the service's circuit breaker is open ("temporarily unavailable", `Retry-After` = time until the next probe), the service is at its concurrency cap (`Retry-After: 1`), it has no healthy instances (`Retry-After: 5`), the gateway's connection pool is exhausted, or the gateway is still starting |
 | `504` | The service didn't respond within the route's timeout |
 
 ### Headers added to upstream requests
@@ -157,7 +157,7 @@ Route body:
  "timeout_seconds": 30, "public": false, "roles": [], "write_roles": ["admin"]}
 ```
 
-Changes take effect for the next request. A request already in flight finishes against the route it started with. Replacing or removing a route also invalidates its cached responses.
+Changes take effect for the next request on this gateway, and on other gateway instances within `GATEWAY_REGISTRY_SYNC_INTERVAL_SECONDS` (they share the database). A request already in flight finishes against the route it started with. Replacing or removing a route also invalidates its cached responses. A route returned by `GET` can be sent back unchanged with `PUT`.
 
 Several instances with load balancing and caching:
 

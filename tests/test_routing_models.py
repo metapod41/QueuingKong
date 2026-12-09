@@ -67,3 +67,16 @@ def test_bad_names_are_rejected(name: str) -> None:
 def test_timeout_bounds(timeout: float) -> None:
     with pytest.raises(ValidationError):
         route(timeout_seconds=timeout)
+
+
+def test_route_survives_a_round_trip_through_its_own_json() -> None:
+    """Database storage and admin GET-then-PUT both depend on this."""
+    single = route()
+    multi = ServiceRoute(name="m", prefix="/m", instances=[{"url": "http://a:1"}, {"url": "http://b:1", "weight": 2}])
+    for original in (single, multi):
+        assert ServiceRoute.model_validate(original.model_dump(mode="json")) == original
+
+
+def test_upstream_url_and_instances_must_agree() -> None:
+    with pytest.raises(ValidationError, match="exactly one"):
+        route(instances=[{"url": "http://other:1"}])

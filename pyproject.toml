@@ -1,6 +1,6 @@
 [project]
 name = "queuingkong"
-version = "0.6.0"
+version = "0.7.0"
 description = "Distributed API gateway and job orchestration platform"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -9,7 +9,8 @@ requires-python = ">=3.11"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-markers = ["integration: starts real server processes (slower)", "redis: needs a real Redis server (skipped when none is reachable)"]
+markers = ["integration: starts real server processes (slower)", "redis: needs a real Redis server (skipped when none is reachable)",
+           "postgres: needs a real PostgreSQL server (skipped when none is reachable)"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra"

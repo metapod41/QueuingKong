@@ -21,7 +21,7 @@ Auth = Annotated[AuthService, Depends(get_auth_service)]
 
 @router.get("", response_model=list[UserPublic])
 async def list_users(auth: Auth) -> list[UserPublic]:
-    return [UserPublic.from_record(user) for user in auth.users.list()]
+    return [UserPublic.from_record(user) for user in await auth.list_users()]
 
 
 @router.post("", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
@@ -33,7 +33,7 @@ async def create_user(body: AdminUserCreate, auth: Auth) -> UserPublic:
 @router.patch("/{username}", response_model=UserPublic)
 async def update_user(username: str, body: AdminUserUpdate, auth: Auth) -> UserPublic:
     """Change roles and/or disable an account. Takes effect on the user's next request."""
-    user = auth.update_user(
+    user = await auth.update_user(
         username,
         roles=frozenset(body.roles) if body.roles is not None else None,
         disabled=body.disabled,

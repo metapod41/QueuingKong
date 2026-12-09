@@ -103,6 +103,25 @@ class GatewaySettings(BaseServiceSettings):
     abuse_block_seconds: int = Field(default=900, ge=10, le=604_800)
     abuse_key_prefix: str = Field(default="qk:abuse", pattern=r"^[A-Za-z0-9:_-]{1,32}$")
 
+    # PostgreSQL. Unset: in-memory storage, allowed only in development and
+    # testing (data is lost on restart and not shared between instances).
+    # e.g. postgresql+asyncpg://user:password@host:5432/queuingkong
+    database_url: SecretStr | None = None
+    database_pool_size: int = Field(default=10, ge=1, le=200)
+    database_max_overflow: int = Field(default=10, ge=0, le=200)
+    database_pool_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    database_statement_timeout_ms: int = Field(default=5000, ge=100, le=600_000)
+    # How long user and API-key lookups are cached per gateway process. Changes
+    # made on *other* gateway instances take up to this long to apply here.
+    auth_cache_seconds: float = Field(default=5.0, ge=0, le=300)
+    # How often each gateway checks the database for registry changes made elsewhere.
+    registry_sync_interval_seconds: float = Field(default=5.0, ge=0.5, le=300)
+    # API usage history (one row per proxied request, written in batches).
+    usage_recording_enabled: bool = True
+    usage_flush_interval_seconds: float = Field(default=2.0, ge=0.1, le=60)
+    usage_batch_size: int = Field(default=500, ge=1, le=10_000)
+    usage_buffer_limit: int = Field(default=10_000, ge=100, le=1_000_000)
+
     # Fault tolerance. Per-route breaker, retry and fallback settings live on each
     # route; these switches turn the mechanisms on or off for the whole gateway.
     circuit_breakers_enabled: bool = True
@@ -113,7 +132,9 @@ class GatewaySettings(BaseServiceSettings):
     redis_circuit_failure_threshold: int = Field(default=3, ge=1, le=100)
     redis_circuit_recovery_seconds: float = Field(default=5.0, gt=0, le=300)
 
-    @field_validator("jwt_secret_key", "bootstrap_admin_username", "bootstrap_admin_password", mode="before")
+    @field_validator(
+        "jwt_secret_key", "bootstrap_admin_username", "bootstrap_admin_password", "database_url", mode="before"
+    )
     @classmethod
     def _blank_means_unset(cls, value: object) -> object:
         # "GATEWAY_JWT_SECRET_KEY=" in an env file means "not configured",
@@ -134,6 +155,8 @@ class GatewaySettings(BaseServiceSettings):
         elif len(self.jwt_secret_key.get_secret_value()) < (minimum := JWT_SECRET_MIN_LENGTH[self.jwt_algorithm]):
             raise ValueError(f"jwt_secret_key must be at least {minimum} characters for {self.jwt_algorithm}")
 
+        if self.database_url is None and self.environment not in ("development", "testing"):
+            raise ValueError(f"database_url is required when environment is '{self.environment}'")
         if (self.bootstrap_admin_username is None) != (self.bootstrap_admin_password is None):
             raise ValueError("set both bootstrap_admin_username and bootstrap_admin_password, or neither")
         if self.bootstrap_admin_password is not None:

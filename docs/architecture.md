@@ -564,11 +564,112 @@ Measured with a paused (hung) Redis: Brick 4 paid about 0.53 s on every request;
 
 `GET /admin/circuits` lists every breaker (state, failure counts, current recovery timeout, times opened); `POST /admin/circuits/{name}/reset` forces one closed.
 
+## Persistence (Brick 7)
+
+Users, API keys, the service registry and API usage history now live in PostgreSQL, so they survive restarts and are shared by every gateway instance. Without `GATEWAY_DATABASE_URL`, in-memory implementations of the same interfaces are used (development and testing only).
+
+### Data model
+
+```mermaid
+erDiagram
+    users ||--o{ user_roles : has
+    users ||--o{ api_keys : owns
+    users |o--o{ api_usage : "made (SET NULL)"
+    api_keys |o--o{ api_usage : "used for (SET NULL)"
+    users {
+        uuid id PK
+        varchar username UK "lowercase (CHECK)"
+        varchar password_hash
+        bool disabled
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    user_roles {
+        uuid user_id PK,FK "ON DELETE CASCADE"
+        varchar role PK "CHECK admin|user"
+    }
+    api_keys {
+        varchar key_id PK
+        uuid owner_id FK "ON DELETE CASCADE"
+        varchar secret_hash "CHECK length 64"
+        jsonb roles
+        timestamptz expires_at
+        timestamptz revoked_at
+        timestamptz last_used_at
+    }
+    service_routes {
+        varchar name PK
+        varchar prefix UK
+        jsonb definition
+    }
+    gateway_config {
+        varchar key PK
+        jsonb value
+        bigint revision
+    }
+    api_usage {
+        bigint id PK
+        timestamptz occurred_at
+        varchar route_name "no FK: history outlives routes"
+        varchar method
+        varchar path "never the query string"
+        smallint status_code "CHECK 100-599"
+        int duration_ms
+        uuid user_id FK
+        varchar api_key_id FK
+    }
+```
+
+Indexes: `api_keys(owner_id, created_at)` for "my keys"; `api_usage(occurred_at)`, `(user_id, occurred_at)` and `(route_name, occurred_at)` for time-range analytics (Brick 9).
+
+Modelling decisions:
+
+- **Roles are a join table, not a column:** it's relational, constrained by a CHECK, and cascades with the user. API-key roles are a JSON array, because they're always read with the key and never queried on their own.
+- **Routes are a hybrid:** `name` and `prefix` are real columns, so the database can enforce uniqueness across gateway instances; the rest of the definition (instances, policies, breaker, retry, cache...) is a JSONB document, validated as a whole by Pydantic and always read and written whole.
+- **Usage keeps its history:** deleting a user or key sets its usage rows' links to NULL; there's deliberately no foreign key from `api_usage` to `service_routes`.
+- **Fixed constraint names** (`pk_`, `uq_`, `ck_`, `fk_`, `ix_` conventions) keep migrations deterministic across databases.
+
+### Components
+
+| Module | Responsibility |
+|---|---|
+| `database/models.py`, `database/types.py` | ORM models; UTC-aware timestamps and JSONB/JSON types that behave the same on PostgreSQL and SQLite |
+| `database/engine.py` | Async engine and pool, session factory, availability check, schema-version check |
+| `database/migrations/` | Alembic environment and versions (`0001` = initial schema) |
+| `database/migrate.py` | `python -m database.migrate`; programmatic upgrade and downgrade |
+| `gateway/auth/repository.py` | Repository interfaces (`Protocol`) and in-memory implementations |
+| `gateway/auth/sql_repository.py` | PostgreSQL user and API-key repositories |
+| `gateway/routing/store.py` | Route store (in-memory and SQL) and `RegistrySynchronizer` |
+| `gateway/usage/recorder.py` | Batched usage recording |
+| `gateway/storage.py` | Backend selection; database outages mapped to 503 |
+
+### Connections, sessions and transactions
+
+- **One `AsyncEngine` per gateway process** owns a pool (`pool_size` + `max_overflow` connections, `pool_timeout`, `pool_pre_ping`, `pool_recycle`). The server-side `statement_timeout` stops runaway queries, and `application_name` makes connections visible in `pg_stat_activity`.
+- **Every repository method is one unit of work:** `async with sessions.begin()` commits on success and rolls back on any exception. Methods return plain records, never ORM objects.
+- **Uniqueness is enforced by constraints** (usernames, route names and prefixes); violations are translated into the same domain errors the in-memory implementation raises.
+- **Last-admin protection under concurrency:** a demotion locks every active admin row (`SELECT ... FOR UPDATE`, ordered by id to avoid deadlocks), then counts admins in a *separate* statement. Under READ COMMITTED a statement that waited for a lock still sees other tables as of its own start, so counting in the locking statement let two concurrent demotions both succeed. A test reproduced it on PostgreSQL.
+
+### Keeping the hot path fast
+
+| Concern | Approach |
+|---|---|
+| Routing | The in-memory registry still decides; `RegistrySynchronizer` polls the `service_registry` revision every `GATEWAY_REGISTRY_SYNC_INTERVAL_SECONDS` and reloads only when it changed. Admin changes bump the revision in the same transaction. |
+| Authentication | User and API-key lookups are cached per process for `GATEWAY_AUTH_CACHE_SECONDS` (misses too). Changes via this process invalidate immediately; other instances see them within the TTL. |
+| `last_used_at` | Written at most once a minute per key, so reads don't become writes. |
+| Usage history | Appended to a bounded buffer; a background task inserts batches; buffered rows survive a short outage and are flushed at shutdown. |
+
+### Migrations and startup
+
+- Schema changes are Alembic migrations (`alembic upgrade head`), a deliberate deployment step.
+- At startup each gateway checks that the database is at the code's expected revision, and refuses to start otherwise ("Database schema is at revision none, expected 0001. Run: alembic upgrade head").
+- The first start against an empty registry seeds it from `GATEWAY_SERVICES`; after that the database wins. Concurrent first starts are safe: exactly one seeds and creates the bootstrap admin.
+- With a database configured, readiness includes a `database` check. When the database is unreachable, requests that need it get `503 Service temporarily unavailable` with `Retry-After: 5`, and liveness stays 200.
+
 ## Planned evolution
 
 | Brick | Architectural change |
 |---|---|
-| 7 | Repositories move to PostgreSQL |
 | 10–15 | A job queue package and worker processes are added alongside the gateway |
 
 ## Naming note: no top-level `queue` package
