@@ -80,11 +80,14 @@ _REQUEST_HEADERS_SET_BY_PROXY = (
 
 class Outcome(StrEnum):
     OK = "ok"
-    CONNECT_ERROR = "connect_error"  # never reached the instance: counts against its health
-    TIMEOUT = "timeout"  # connect/read/write timeout: counts against its health
+    CONNECT_ERROR = "connect_error"  # no connection: the request never reached the instance
+    CONNECT_TIMEOUT = "connect_timeout"  # likewise never sent
+    TIMEOUT = "timeout"  # read/write timeout: the instance may have processed the request
     POOL_EXHAUSTED = "pool_exhausted"  # the gateway's own limit, not the instance's fault
-    PROTOCOL_ERROR = "protocol_error"
-    ABORTED = "aborted"  # failed or disconnected mid-stream
+    PROTOCOL_ERROR = "protocol_error"  # broken response: may have been processed
+    UPSTREAM_ABORTED = "upstream_aborted"  # the upstream failed mid-stream
+    CLIENT_ABORTED = "client_aborted"  # the client went away mid-stream (not the upstream's fault)
+    DISCARDED = "discarded"  # the gateway dropped the response unsent (to retry elsewhere)
 
 
 FinishCallback = Callable[[Outcome, bytes | None], Awaitable[None]]
@@ -191,6 +194,8 @@ class UpstreamStreamingResponse(StreamingResponse):
         self._captured: list[bytes] | None = [] if capture_limit > 0 else None
         self._captured_size = 0
         self._completed = False
+        self._upstream_failed = False
+        self._finished = False
 
     async def _relay(self, upstream: httpx.Response, route_name: str) -> AsyncIterator[bytes]:
         try:
@@ -209,20 +214,34 @@ class UpstreamStreamingResponse(StreamingResponse):
         except httpx.TransportError:
             # Status and headers are already sent, so the only honest signal
             # left is to abort the connection; the client sees a truncated body.
+            self._upstream_failed = True
             logger.warning("Upstream '%s' failed mid-response; aborting", route_name)
             raise
+
+    async def _finish(self, outcome: Outcome, body: bytes | None) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        await self._upstream.aclose()
+        try:
+            await self._on_finish(outcome, body)
+        except Exception:  # bookkeeping must never break the response path
+            logger.exception("on_finish callback failed")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self._upstream.aclose()
-            outcome = Outcome.OK if self._completed else Outcome.ABORTED
+            if self._completed:
+                outcome = Outcome.OK
+            else:
+                outcome = Outcome.UPSTREAM_ABORTED if self._upstream_failed else Outcome.CLIENT_ABORTED
             body = b"".join(self._captured) if self._completed and self._captured is not None else None
-            try:
-                await self._on_finish(outcome, body)
-            except Exception:  # bookkeeping must never break the response path
-                logger.exception("on_finish callback failed")
+            await self._finish(outcome, body)
+
+    async def discard(self) -> None:
+        """Release the upstream without sending anything (e.g. a 503 about to be retried)."""
+        await self._finish(Outcome.DISCARDED, None)
 
 
 class ReverseProxy:
@@ -231,8 +250,10 @@ class ReverseProxy:
         self._default_timeout = settings.upstream_timeout_seconds
         self._connect_timeout = settings.upstream_connect_timeout_seconds
 
-    def _timeout_for(self, match: RouteMatch) -> httpx.Timeout:
+    def _timeout_for(self, match: RouteMatch, cap: float | None = None) -> httpx.Timeout:
         total = match.route.timeout_seconds or self._default_timeout
+        if cap is not None:
+            total = max(0.001, min(total, cap))  # never past the request's overall deadline
         connect = min(self._connect_timeout, total)
         # read/write apply per network operation (e.g. per chunk), not to the
         # whole exchange. A hard end-to-end deadline arrives with Brick 8.
@@ -247,6 +268,7 @@ class ReverseProxy:
         instance_url: str | None = None,
         on_finish: FinishCallback = _ignore_finish,
         capture_limit: int = 0,
+        timeout_cap: float | None = None,
     ) -> Response:
         route = match.route
         instance_url = instance_url or route.instances[0].url
@@ -263,7 +285,7 @@ class ReverseProxy:
             url,
             headers=build_upstream_headers(request, match, principal),
             content=body,
-            timeout=self._timeout_for(match),
+            timeout=self._timeout_for(match, timeout_cap),
         )
 
         try:
@@ -274,6 +296,10 @@ class ReverseProxy:
             return error_response(
                 status.HTTP_503_SERVICE_UNAVAILABLE, f"Gateway is at capacity for service '{route.name}'"
             )
+        except httpx.ConnectTimeout:
+            logger.warning("Upstream '%s' did not accept a connection in time at %s", route.name, instance_url)
+            await on_finish(Outcome.CONNECT_TIMEOUT, None)
+            return error_response(status.HTTP_504_GATEWAY_TIMEOUT, f"Service '{route.name}' did not respond in time")
         except httpx.TimeoutException as exc:
             logger.warning("Upstream '%s' timed out at %s (%s)", route.name, instance_url, type(exc).__name__)
             await on_finish(Outcome.TIMEOUT, None)

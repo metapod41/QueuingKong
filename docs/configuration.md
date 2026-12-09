@@ -68,6 +68,11 @@ Route validation rules:
 - `max_concurrent_requests`: optional in-flight cap across all instances (503 when exceeded).
 - `cache_ttl_seconds`: optional, 1-86400; enables response caching for GETs.
 - `cache_scope`: `user` (default, one entry per caller) or `shared` (one entry for everyone; only for responses identical for all callers).
+- `cache_stale_if_error_seconds`: optional; keep cached entries this much longer, served only as a fallback when the service fails (needs `cache_ttl_seconds`).
+- `total_timeout_seconds`: optional deadline (0-600 s) for the whole exchange, including retries and backoff.
+- `circuit_breaker`: object with `enabled` (true), `failure_threshold` (5 consecutive), `failure_rate_threshold` (0.5), `window_size` (20), `minimum_calls` (10, at most `window_size`), `recovery_timeout_seconds` (10), `max_recovery_timeout_seconds` (120), `half_open_max_calls` (1), `success_threshold` (2), `failure_status_codes` ([500, 502, 503, 504]).
+- `retry`: object with `attempts` (2 = one retry; 1 disables), `backoff_initial_ms` (50), `backoff_max_ms` (1000), `retry_on_status` ([502, 503, 504], 5xx only), `budget_ratio` (0.2), `budget_min_per_window` (3).
+- `fallback`: optional `{"status_code": 200, "body": <any JSON>, "headers": {}}`, served when the service is unavailable.
 
 Example, pointing the users route at another host with a longer timeout:
 
@@ -150,6 +155,16 @@ An invalid rate (`lots/minute`, `10/ms`, `0/m`) stops the gateway at startup.
 | `GATEWAY_ABUSE_WINDOW_SECONDS` | `300` | Window in which strikes accumulate |
 | `GATEWAY_ABUSE_BLOCK_SECONDS` | `900` | Block duration |
 | `GATEWAY_ABUSE_KEY_PREFIX` | `qk:abuse` | Redis key namespace |
+
+## Fault-tolerance settings
+
+| Variable | Default | Description |
+|---|---|---|
+| `GATEWAY_CIRCUIT_BREAKERS_ENABLED` | `true` | Per-route circuit breakers (each route can also disable its own) |
+| `GATEWAY_RETRIES_ENABLED` | `true` | When false, every route behaves as `retry.attempts = 1` |
+| `GATEWAY_REDIS_CIRCUIT_BREAKER_ENABLED` | `true` | Skip Redis after repeated failures instead of waiting for timeouts |
+| `GATEWAY_REDIS_CIRCUIT_FAILURE_THRESHOLD` | `3` | Consecutive Redis connection errors or timeouts that open the breaker |
+| `GATEWAY_REDIS_CIRCUIT_RECOVERY_SECONDS` | `5` | How long Redis is skipped before a probe |
 
 ## Service-specific settings
 

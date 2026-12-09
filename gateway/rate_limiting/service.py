@@ -36,6 +36,7 @@ from gateway.auth.models import Principal
 from gateway.rate_limiting.algorithms import RateLimiter, RateLimitResult, seconds_ceil
 from gateway.rate_limiting.identity import account_key, identity_key, ip_bucket
 from gateway.rate_limiting.rates import Rate
+from gateway.resilience.redis_guard import UNGUARDED, RedisGuard
 
 logger = logging.getLogger(__name__)
 
@@ -81,8 +82,10 @@ class RateLimitService:
         register_ip: Rate,
         fail_open: bool,
         enabled: bool = True,
+        guard: RedisGuard = UNGUARDED,
     ) -> None:
         self.limiter = limiter
+        self.guard = guard
         self.key_prefix = key_prefix
         self.tiers = {"anonymous": anonymous, "user": user, "api_key": api_key}
         self.login_ip = login_ip
@@ -100,7 +103,7 @@ class RateLimitService:
         if not self.enabled:
             return None
         try:
-            result = await self.limiter.hit(self._key(scope, identifier), rate)
+            result = await self.guard.call(lambda: self.limiter.hit(self._key(scope, identifier), rate))
         except (RedisError, OSError) as exc:
             now = time.monotonic()
             if now - self._last_failure_log >= FAILURE_LOG_INTERVAL_SECONDS:

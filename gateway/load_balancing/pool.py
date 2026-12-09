@@ -104,11 +104,17 @@ class UpstreamPool:
             self._strategies[route.name] = cached
         return cached[1]
 
-    def acquire(self, route: ServiceRoute) -> Lease:
-        """Pick an instance for one request and count it as in flight."""
-        candidates = self.healthy_instances(route)
-        if not candidates:
+    def acquire(self, route: ServiceRoute, exclude: frozenset[str] | set[str] = frozenset()) -> Lease:
+        """Pick an instance for one request and count it as in flight.
+
+        ``exclude`` lists instances that already failed this request: a retry
+        prefers a *different* healthy instance, and falls back to the same
+        ones only if no other is available.
+        """
+        healthy = self.healthy_instances(route)
+        if not healthy:
             raise NoHealthyInstanceError(route.name)
+        candidates = [instance for instance in healthy if instance.url not in exclude] or healthy
         instance = self._strategy_for(route).pick(
             candidates, lambda i: self.state(route.name, i.url).in_flight
         )

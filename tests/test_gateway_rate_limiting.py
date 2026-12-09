@@ -217,7 +217,8 @@ def _gateway_with_broken_redis(recorder, **overrides) -> tuple[TestClient, faker
 
 
 def test_fail_open_allows_traffic_when_redis_is_down(recorder) -> None:
-    client, server = _gateway_with_broken_redis(recorder, rate_limit_anonymous="1/minute")
+    clock = _Clock()
+    client, server = _gateway_with_broken_redis(recorder, rate_limit_anonymous="1/minute", clock=clock)
     with client:
         server.connected = False  # simulate Redis going away
         responses = [client.get("/api/status") for _ in range(5)]
@@ -225,8 +226,23 @@ def test_fail_open_allows_traffic_when_redis_is_down(recorder) -> None:
         assert "x-ratelimit-limit" not in responses[0].headers
         assert client.get("/health/ready").status_code == 200  # still in rotation
 
-        server.connected = True  # Redis is back: limits apply again
+        server.connected = True  # Redis is back, but its circuit breaker is still open...
+        assert client.get("/api/status").status_code == 200
+        assert "x-ratelimit-limit" not in client.get("/api/status").headers
+
+        clock.advance(6)  # ...until the recovery period passes; then a probe closes it
         assert [client.get("/api/status").status_code for _ in range(2)] == [200, 429]
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
 
 def test_fail_closed_rejects_traffic_when_redis_is_down(recorder) -> None:

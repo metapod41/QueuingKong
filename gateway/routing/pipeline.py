@@ -7,35 +7,54 @@
     5. authorize                                          403
     6. response cache lookup (GET on cached routes)       200 from cache, X-Cache: HIT
     7. concurrency cap for the service (throttling)       503
-    8. pick a healthy instance (load balancing)           503 if none is healthy
-    9. forward, stream back                               502 / 503 / 504
+    8. attempt loop, up to ``retry.attempts`` times:
+         circuit breaker admits the call?                 no -> fallback
+         pick a healthy instance not yet tried            none -> fallback
+         forward (timeout capped by the overall deadline)
+         success -> return; safe-to-retry failure -> back off, next attempt
+    9. every attempt failed -> fallback: stale cache, static response, or the error
    10. on finish: release the instance, record passive health, fill the cache;
        for successful writes, invalidate the route's cache
 
 Cheap rejections come first, so a blocked or unauthenticated request never
 costs a cache lookup or an upstream connection. Abuse strikes for 401s and
-429s are recorded by the global exception handlers (``gateway.abuse.hooks``),
-so gateway endpoints and proxied routes count them the same way, once.
+429s are recorded by the global exception handlers (``gateway.abuse.hooks``).
+
+Retries never duplicate side effects: see ``gateway/resilience/retry.py``
+for which failures are retried for which methods.
 """
 
+import asyncio
 import logging
+import math
 import time
 
 from fastapi import HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
+from core.errors import error_response
 from gateway.abuse.detector import AbuseDetector
 from gateway.auth.dependencies import authenticate_headers
+from gateway.auth.models import Principal
 from gateway.auth.policy import SAFE_METHODS, authorize_route
 from gateway.auth.service import AuthService
 from gateway.caching.cache import CachedResponse, CacheLookup, ResponseCache, request_cache_mode, response_is_cacheable
-from gateway.load_balancing.pool import NoHealthyInstanceError, UpstreamPool
+from gateway.load_balancing.pool import Lease, NoHealthyInstanceError, UpstreamPool
 from gateway.rate_limiting.identity import client_ip, identity_key, ip_bucket
 from gateway.rate_limiting.service import RateLimitService, rate_limit_headers
-from gateway.routing.proxy import Outcome, ReverseProxy, UpstreamStreamingResponse
+from gateway.resilience.circuit_breaker import CircuitOpenError
+from gateway.resilience.registry import ResilienceRegistry
+from gateway.resilience.retry import backoff_delay, is_retryable
+from gateway.routing.models import ServiceRoute
+from gateway.routing.proxy import FinishCallback, Outcome, ReverseProxy, UpstreamStreamingResponse
 from gateway.routing.registry import RouteMatch
 
 logger = logging.getLogger(__name__)
+
+# Failures that say something about the instance's health (passive checks).
+_INSTANCE_FAILURES = frozenset({Outcome.CONNECT_ERROR, Outcome.CONNECT_TIMEOUT, Outcome.TIMEOUT})
+
 
 def _add_headers(response: Response, headers: dict[str, str]) -> None:
     response.raw_headers += [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
@@ -50,14 +69,18 @@ class ProxyPipeline:
         abuse: AbuseDetector,
         cache: ResponseCache,
         pool: UpstreamPool,
+        resilience: ResilienceRegistry,
         trusted_proxy_hops: int,
+        clock=time.monotonic,
     ) -> None:
         self.auth = auth
         self.rate_limits = rate_limits
         self.abuse = abuse
         self.cache = cache
         self.pool = pool
+        self.resilience = resilience
         self.trusted_proxy_hops = trusted_proxy_hops
+        self._clock = clock
 
     async def handle(self, request: Request, match: RouteMatch, proxy: ReverseProxy) -> Response:
         route = match.route
@@ -72,78 +95,199 @@ class ProxyPipeline:
         limit = await self.rate_limits.check_request(principal, ip)
         authorize_route(principal, route, request.method)
 
-        # 6: cache
+        # 6: cache. A stale entry is kept aside as a possible fallback.
         mode = request_cache_mode(route, request)
         slot: CacheLookup | None = None
         if mode != "off":
-            slot = await self.cache.lookup(route, request, principal, read=mode == "normal")
-            if slot is not None and slot.hit is not None:
+            slot = await self.cache.lookup(route, request, principal, read=True)
+            if mode == "normal" and slot is not None and slot.hit is not None:
                 response = slot.hit.to_response()
                 if limit is not None:
                     _add_headers(response, rate_limit_headers(limit))
                 return response
+        stale = slot.stale if slot is not None and route.cache_stale_if_error_seconds else None
 
-        # 7-8: throttle, then choose an instance
+        # 7: throttle
         if route.max_concurrent_requests is not None and self.pool.in_flight(route) >= route.max_concurrent_requests:
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
                 f"Service '{route.name}' is at capacity",
                 headers={"Retry-After": "1"},
             )
-        try:
-            lease = self.pool.acquire(route)
-        except NoHealthyInstanceError:
-            logger.warning("No healthy instances for '%s'", route.name)
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                f"Service '{route.name}' has no healthy instances",
-                headers={"Retry-After": "5"},
-            ) from None
 
-        # 9-10: forward; bookkeeping runs when the exchange finishes
-        holder: dict[str, UpstreamStreamingResponse] = {}
-
-        async def on_finish(outcome: Outcome, body: bytes | None) -> None:
-            lease.release(
-                connection_failed=outcome in (Outcome.CONNECT_ERROR, Outcome.TIMEOUT), error=outcome.value
-            )
-            upstream_response = holder.get("response")
-            if (
-                outcome is Outcome.OK
-                and body is not None
-                and slot is not None
-                and upstream_response is not None
-                and response_is_cacheable(upstream_response.status_code, upstream_response.upstream_headers)
-            ):
-                cached = CachedResponse(
-                    upstream_response.status_code, upstream_response.upstream_headers, body, time.time()
-                )
-                await self.cache.store(slot, cached, route.cache_ttl_seconds)
-
-        try:
-            response = await proxy.forward(
-                request,
-                match,
-                principal,
-                instance_url=lease.instance.url,
-                on_finish=on_finish,
-                capture_limit=self.cache.max_body_bytes if slot is not None else 0,
-            )
-        except BaseException:
-            lease.release()  # e.g. the client vanished while the body was being read
-            raise
+        # 8-9
+        response = await self._call_upstream(request, match, principal, proxy, slot, stale)
 
         if isinstance(response, UpstreamStreamingResponse):
-            holder["response"] = response
             if slot is not None:
                 _add_headers(response, {"X-Cache": "MISS"})
-            if (
-                route.cache_ttl_seconds is not None
-                and request.method not in SAFE_METHODS
-                and response.status_code < 400
-            ):
+            if route.cache_ttl_seconds is not None and request.method not in SAFE_METHODS and response.status_code < 400:
                 # A successful write may have changed anything this route serves.
                 await self.cache.invalidate(route.name)
         if limit is not None:
             _add_headers(response, rate_limit_headers(limit))
         return response
+
+    # --- Attempts ---------------------------------------------------------------------
+
+    def _on_finish(
+        self, lease: Lease, route: ServiceRoute, slot: CacheLookup | None, attempt: dict
+    ) -> FinishCallback:
+        """Bookkeeping for one attempt; ``attempt`` collects what happened to it."""
+
+        async def on_finish(outcome: Outcome, body: bytes | None) -> None:
+            attempt["outcome"] = outcome
+            lease.release(connection_failed=outcome in _INSTANCE_FAILURES, error=outcome.value)
+            response = attempt.get("response")
+            if (
+                outcome is Outcome.OK
+                and body is not None
+                and slot is not None
+                and response is not None
+                and response_is_cacheable(response.status_code, response.upstream_headers)
+            ):
+                cached = CachedResponse(response.status_code, response.upstream_headers, body, time.time())
+                await self.cache.store(slot, cached, route.cache_ttl_seconds, route.cache_stale_if_error_seconds or 0)
+
+        return on_finish
+
+    async def _call_upstream(
+        self,
+        request: Request,
+        match: RouteMatch,
+        principal: Principal | None,
+        proxy: ReverseProxy,
+        slot: CacheLookup | None,
+        stale: CachedResponse | None,
+    ) -> Response:
+        route = match.route
+        breaker = self.resilience.breaker_for(route)
+        budget = self.resilience.budget_for(route)
+        policy = self.resilience.retry_settings_for(route)
+        budget.record_request()
+
+        deadline = self._clock() + route.total_timeout_seconds if route.total_timeout_seconds else math.inf
+        tried: set[str] = set()
+        last_error: Response | None = None
+
+        for number in range(1, policy.attempts + 1):
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                break
+
+            try:
+                permit = breaker.acquire() if breaker is not None else None
+            except CircuitOpenError as exc:
+                return self._fallback(route, request, stale, "circuit_open", exc.retry_after, last_error)
+            try:
+                lease = self.pool.acquire(route, exclude=tried)
+            except NoHealthyInstanceError:
+                if permit is not None:
+                    permit.ignore()
+                logger.warning("No healthy instances for '%s'", route.name)
+                return self._fallback(route, request, stale, "no_healthy_instances", 5, last_error)
+            tried.add(lease.instance.url)
+
+            attempt: dict = {}
+            try:
+                response = await proxy.forward(
+                    request,
+                    match,
+                    principal,
+                    instance_url=lease.instance.url,
+                    on_finish=self._on_finish(lease, route, slot, attempt),
+                    capture_limit=self.cache.max_body_bytes if slot is not None else 0,
+                    timeout_cap=None if math.isinf(remaining) else remaining,
+                )
+            except BaseException:
+                lease.release()  # e.g. the client vanished while the body was being read
+                if permit is not None:
+                    permit.ignore()
+                raise
+
+            has_more = number < policy.attempts
+            if isinstance(response, UpstreamStreamingResponse):
+                attempt["response"] = response
+                failed = response.status_code in route.circuit_breaker.failure_status_codes
+                if permit is not None:
+                    permit.failure() if failed else permit.success()
+                if not failed:
+                    return response
+                if has_more and is_retryable(request.method, None, response.status_code, policy) \
+                        and await self._may_retry(number, policy, budget, deadline):
+                    logger.info("Retrying %s %s after HTTP %d (attempt %d)", request.method, route.name,
+                                response.status_code, number)
+                    await response.discard()
+                    continue
+                if stale is not None:  # stale-if-error also covers 5xx (RFC 5861)
+                    await response.discard()
+                    return self._fallback(route, request, stale, "upstream_error", 5, None)
+                return response  # the service's own error, passed through
+
+            # A transport failure: the proxy already built an error response.
+            outcome = attempt.get("outcome")
+            if outcome is Outcome.POOL_EXHAUSTED:  # the gateway's limit, not the service's fault
+                if permit is not None:
+                    permit.ignore()
+                return response
+            if permit is not None:
+                permit.failure()
+            last_error = response
+            if has_more and is_retryable(request.method, outcome, None, policy) \
+                    and await self._may_retry(number, policy, budget, deadline):
+                logger.info("Retrying %s %s after %s (attempt %d)", request.method, route.name, outcome, number)
+                continue
+            break
+
+        return self._fallback(route, request, stale, "upstream_failed", 5, last_error)
+
+    async def _may_retry(self, number: int, policy, budget, deadline: float) -> bool:
+        """Check the budget and the deadline, then back off. True if a retry should follow."""
+        delay = backoff_delay(number, policy)
+        if self._clock() + delay >= deadline:
+            return False
+        if not budget.try_spend():
+            logger.warning("Retry budget exhausted; not retrying")
+            return False
+        if delay > 0:
+            await asyncio.sleep(delay)
+        return True
+
+    # --- Fallbacks ---------------------------------------------------------------------
+
+    def _fallback(
+        self,
+        route: ServiceRoute,
+        request: Request,
+        stale: CachedResponse | None,
+        reason: str,
+        retry_after: float,
+        last_error: Response | None,
+    ) -> Response:
+        """Best answer when the service can't give one: stale cache, static, or an error."""
+        if stale is not None:
+            response = stale.to_response(cache_status="STALE")
+            _add_headers(response, {"X-Fallback": "stale-cache"})
+            logger.info("Serving stale cache for '%s' (%s)", route.name, reason)
+            return response
+        if route.fallback is not None and reason != "upstream_error":
+            response = JSONResponse(route.fallback.body, status_code=route.fallback.status_code,
+                                    headers=route.fallback.headers)
+            _add_headers(response, {"X-Fallback": "static"})
+            return response
+        if last_error is not None:
+            return last_error
+        wait = str(max(1, math.ceil(retry_after)))
+        if reason == "circuit_open":
+            return error_response(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                f"Service '{route.name}' is temporarily unavailable",
+                headers={"Retry-After": wait},
+            )
+        if reason == "no_healthy_instances":
+            return error_response(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                f"Service '{route.name}' has no healthy instances",
+                headers={"Retry-After": wait},
+            )
+        return error_response(status.HTTP_504_GATEWAY_TIMEOUT, f"Service '{route.name}' did not respond in time")

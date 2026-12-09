@@ -476,11 +476,98 @@ Invalidation is an O(1) `INCR` of a per-route version embedded in every key. Eac
 
 `GATEWAY_ABUSE_STRIKE_THRESHOLD` strikes within `GATEWAY_ABUSE_WINDOW_SECONDS` block the subject for `GATEWAY_ABUSE_BLOCK_SECONDS`. Blocked requests get `429` with the remaining time as `Retry-After`, before authentication runs. An IP block affects everyone behind that IP, including admins. Admins can list and lift blocks.
 
+## Fault tolerance (Brick 6)
+
+Failures in one service, or in Redis, must not spread to the whole platform. Three mechanisms work together on every proxied request: **retries** absorb transient failures, a **circuit breaker** stops calling a service that keeps failing, and **fallbacks** give the best possible answer when the service can't.
+
+### The attempt loop
+
+```mermaid
+flowchart TD
+    S["request (after auth, limits, cache, throttle)"] --> B{"circuit breaker<br/>admits?"}
+    B -- "open" --> F["fallback"]
+    B -- yes --> I{"healthy instance<br/>not yet tried?"}
+    I -- none --> F
+    I --> FW["forward<br/>timeout = min(route timeout, time left)"]
+    FW --> C{"result"}
+    C -- "2xx-4xx" --> OK["return; breaker: success"]
+    C -- "5xx / transport failure" --> R{"retryable for this method?<br/>attempts, budget, deadline left?"}
+    R -- yes --> W["backoff with full jitter"] --> B
+    R -- no --> F
+    F --> F1{"stale cache?"} -- yes --> SC["200 X-Cache: STALE<br/>X-Fallback: stale-cache"]
+    F1 -- no --> F2{"static fallback?"} -- yes --> ST["configured response<br/>X-Fallback: static"]
+    F2 -- no --> ER["last error, or 503 + Retry-After"]
+```
+
+### Components (`gateway/resilience/`)
+
+| Module | Responsibility |
+|---|---|
+| `circuit_breaker.py` | Closed / Open / Half-Open state machine, consecutive and rate-based tripping, exponential recovery backoff, permits with generations |
+| `retry.py` | Which failures are safe to retry for which methods; full-jitter backoff; retry budget |
+| `registry.py` | One breaker and one retry budget per route, plus named breakers (Redis); rebuilt when the route's settings change |
+| `redis_guard.py` | Circuit breaker around every hot-path Redis call (rate limits, cache, abuse) |
+
+### Circuit breaker
+
+```mermaid
+stateDiagram-v2
+    [*] --> Closed
+    Closed --> Open: N consecutive failures, or failure rate >= threshold (after minimum calls)
+    Open --> HalfOpen: recovery timeout elapsed
+    HalfOpen --> Closed: success_threshold probes succeed
+    HalfOpen --> Open: a probe fails (recovery timeout doubles, up to the max)
+```
+
+- **Per service**, not per instance. Instance failures are handled by health checks (Brick 5); a route breaker catches every instance failing together (for example a shared database outage).
+- **Failure classification:** connect errors, timeouts, broken responses and `failure_status_codes` (default 500, 502, 503, 504) count as failures. 4xx, client disconnects and the gateway's own pool exhaustion don't.
+- **Open:** requests fail immediately (no upstream call) with `503 Service '<name>' is temporarily unavailable` and `Retry-After`, or a fallback.
+- **Half-open:** at most `half_open_max_calls` probes at a time; all others keep failing fast.
+- **Generations:** an outcome reported by a call admitted under an earlier state is ignored, so a slow request that started while closed can't close an open breaker by succeeding late.
+- **No locks:** every method is synchronous and never awaits, so each check-and-update is atomic on the event loop.
+
+Measured against a real upstream that took 1 s and then returned 500: three slow 500s, then 503 in 8-31 ms instead of 1 s; after the 5 s recovery period one probe succeeded and the breaker closed.
+
+### Retries
+
+| Failure | Possibly processed by the service? | Retried for |
+|---|---|---|
+| Connect error, connect timeout | No | Every method |
+| Read/write timeout, broken response | Maybe | Idempotent methods (GET, HEAD, OPTIONS, TRACE, PUT, DELETE) |
+| Status in `retry_on_status` (default 502, 503, 504) | Maybe | Idempotent methods |
+| 500 and other statuses, 4xx | | Never |
+| Gateway pool exhausted | No, but retrying won't help | Never |
+
+- A retry goes to a **different healthy instance** when one exists.
+- **Backoff** is exponential with full jitter (random delay between 0 and `min(max, initial x 2^(n-1))`), so clients that failed together don't retry in lockstep.
+- The **retry budget** (per route, rolling 10 s) allows retries for at most `budget_ratio` of requests (plus a small floor), so a failing service sees at most about 1.2x its normal load, not `attempts` times.
+- **`total_timeout_seconds`** bounds the whole exchange: each attempt's timeout is capped by the time left, and no retry starts past the deadline.
+- Retrying is possible only because request bodies are buffered (a Brick 2 decision). A 5xx response that will be retried is discarded before anything reaches the client.
+
+Measured: killing one of three product instances during 30 requests gave **30/30 successes** (in Brick 5, without retries: 29 successes and one 502).
+
+### Fallbacks
+
+Used when the service can't give an answer: circuit open, no healthy instance, or every attempt failed.
+
+1. **Stale cache** (`cache_stale_if_error_seconds`): the last cached copy, even past its TTL (RFC 5861 stale-if-error; also applies when the final attempt returned a 5xx). Marked `X-Cache: STALE` and `X-Fallback: stale-cache`.
+2. **Static fallback** (`fallback`): a configured status, JSON body and headers, marked `X-Fallback: static`. It's never used to mask a response the service actually gave.
+3. Otherwise the last error (502/504), or `503` with `Retry-After`.
+
+### Redis circuit breaker
+
+Every hot-path Redis call (rate limiting, cache, abuse detection) goes through `RedisGuard`. After `GATEWAY_REDIS_CIRCUIT_FAILURE_THRESHOLD` consecutive connection errors or timeouts, Redis is skipped entirely until the recovery period passes. The components then behave exactly as during an outage (fail open, or fail closed for the rate limiter if so configured), but without waiting for timeouts. Script errors (`ResponseError`) don't count, because they say nothing about availability.
+
+Measured with a paused (hung) Redis: Brick 4 paid about 0.53 s on every request; now the first request pays about 1.5 s (three timed-out calls trip the breaker) and every following request takes about 10 ms.
+
+### Admin
+
+`GET /admin/circuits` lists every breaker (state, failure counts, current recovery timeout, times opened); `POST /admin/circuits/{name}/reset` forces one closed.
+
 ## Planned evolution
 
 | Brick | Architectural change |
 |---|---|
-| 6 | Circuit breaking and retries added to the gateway's request pipeline |
 | 7 | Repositories move to PostgreSQL |
 | 10–15 | A job queue package and worker processes are added alongside the gateway |
 

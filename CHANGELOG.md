@@ -5,6 +5,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
+Brick 6: circuit breakers and fault tolerance.
+
+### Added
+- `gateway/resilience/` package:
+  - `CircuitBreaker`: closed/open/half-open state machine; trips on consecutive failures or on failure rate over a sliding window (after `minimum_calls`); exponential recovery backoff; bounded half-open probes; permit generations so late outcomes from an earlier state are ignored; injectable clock.
+  - Retry policy: connection failures retried for any method; timeouts, broken responses and configurable 5xx only for idempotent methods; exponential backoff with full jitter; per-route retry budget; retries prefer a different healthy instance.
+  - `RedisGuard`: circuit breaker around rate-limit, cache and abuse Redis calls; skips Redis after repeated connection errors or timeouts.
+- Per-route `circuit_breaker`, `retry`, `fallback`, `total_timeout_seconds` and `cache_stale_if_error_seconds` settings.
+- Fallbacks: stale cache (stale-if-error, also for final 5xx), then static response, then error with `Retry-After`. Marked with `X-Fallback`.
+- Request deadline: each attempt's timeout is capped by the time left; no retry starts past it.
+- `GET /admin/circuits`, `POST /admin/circuits/{name}/reset`.
+- Settings: `GATEWAY_CIRCUIT_BREAKERS_ENABLED`, `GATEWAY_RETRIES_ENABLED`, `GATEWAY_REDIS_CIRCUIT_*`.
+- About 77 tests, including every breaker transition, a retry safety table, backoff bounds, budgets, deadlines, fallbacks, and a realistic Redis outage.
+
+### Changed
+- Proxy outcomes are finer-grained: `connect_timeout` (never sent) is split from `timeout`; mid-stream aborts are split into `upstream_aborted` and `client_aborted`; `discarded` is new.
+- The response cache judges freshness from the entry's age, so stale copies can be kept for fallbacks.
+- `UpstreamPool.acquire` accepts instances to avoid.
+
+### Measured
+- One of three product instances killed during 30 requests: 30/30 succeeded (29/30 before retries).
+- Redis hung: about 10 ms per request after the breaker opens (about 530 ms on every request before).
+
 ## [0.5.0] - 2026-12-09
 
 Brick 5: traffic management and load balancing.

@@ -64,9 +64,16 @@ def test_in_flight_returns_to_zero(make_gateway, make_recorder) -> None:
     client = make_gateway(make_recorder(handler), as_admin=False, services=[multi(weights=(1, 1))])
     codes = [client.get("/api/catalog").status_code for _ in range(4)]
 
-    assert sorted(codes) == [200, 200, 502, 502]
+    # Requests that hit node1 fail to connect and are retried on node0 (Brick 6).
+    assert codes == [200] * 4
     route = client.app.state.service_registry.get("catalog")
-    assert client.app.state.pool.in_flight(route) == 0  # released after streaming and after errors
+    assert client.app.state.pool.in_flight(route) == 0  # released after streaming, errors and retries
+
+    # Without retries, the connection failures reach the client; the leases are still released.
+    no_retry = multi(weights=(1, 1), retry={"attempts": 1})
+    client = make_gateway(make_recorder(handler), as_admin=False, services=[no_retry])
+    assert sorted(client.get("/api/catalog").status_code for _ in range(4)) == [200, 200, 502, 502]
+    assert client.app.state.pool.in_flight(client.app.state.service_registry.get("catalog")) == 0
 
 
 def test_unhealthy_instances_receive_no_traffic(make_gateway, recorder) -> None:
@@ -106,10 +113,9 @@ def test_passive_failures_eject_a_dead_instance(make_gateway, make_recorder) -> 
     )
     codes = [client.get("/api/catalog").status_code for _ in range(8)]
 
-    # Active and passive failures share one streak, and the first background
-    # probe may already have counted one, so ejection takes 1-2 failed requests.
-    assert 1 <= codes.count(502) <= client.app.state.pool.unhealthy_threshold
-    assert codes[-4:] == [200] * 4  # then node1 is out of rotation
+    # Requests that land on node1 are retried on node0, so clients never see
+    # the failures; the failed attempts still eject node1.
+    assert codes == [200] * 8
     state = client.app.state.pool.state("catalog", "http://node1:9001/catalog")
     assert not state.healthy
     assert state.last_error.startswith("request:")  # ejected by real traffic, not only by probes

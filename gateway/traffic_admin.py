@@ -1,4 +1,4 @@
-"""Admin endpoints for traffic management: response cache and abuse blocks."""
+"""Admin endpoints for traffic management: response cache, abuse blocks, circuit breakers."""
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel
@@ -34,3 +34,29 @@ async def unblock(subject: str, request: Request) -> Response:
     if not await request.app.state.abuse.unblock(subject):
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"'{subject}' is not blocked")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+class CircuitStatus(BaseModel):
+    name: str
+    state: str
+    consecutive_failures: int
+    window_calls: int
+    window_failure_rate: float
+    retry_after_seconds: float
+    current_recovery_timeout_seconds: float
+    times_opened: int
+
+
+@router.get("/circuits", response_model=list[CircuitStatus], summary="Circuit breaker states")
+async def list_circuits(request: Request) -> list[CircuitStatus]:
+    """Breakers appear once their route has received traffic; 'redis' guards the shared Redis."""
+    return [CircuitStatus(**row) for row in request.app.state.resilience.snapshot()]
+
+
+@router.post("/circuits/{name}/reset", response_model=CircuitStatus, summary="Force a circuit closed")
+async def reset_circuit(name: str, request: Request) -> CircuitStatus:
+    breaker = request.app.state.resilience.get(name)
+    if breaker is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"No circuit named '{name}'")
+    breaker.reset()
+    return CircuitStatus(**breaker.snapshot())

@@ -34,6 +34,11 @@ lookup happened, so a stale fill lands in an already-abandoned version.
 
 Keys use a hash tag (``{route}``) so a route's version and entries share one
 Redis Cluster slot.
+
+Stale-if-error (RFC 5861): with ``cache_stale_if_error_seconds``, entries stay
+in Redis that much longer than their TTL. Past the TTL they are never served
+normally, only as a fallback when the service can't answer (circuit open,
+no healthy instance, or all attempts failed).
 """
 
 import base64
@@ -49,6 +54,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from gateway.auth.models import Principal
+from gateway.resilience.redis_guard import UNGUARDED, RedisGuard
 from gateway.routing.models import ServiceRoute
 
 logger = logging.getLogger(__name__)
@@ -104,7 +110,10 @@ class CachedResponse:
         data = json.loads(raw)
         return cls(data["s"], [tuple(pair) for pair in data["h"]], base64.b64decode(data["b"]), data["t"])
 
-    def to_response(self) -> Response:
+    def age(self) -> float:
+        return max(0.0, time.time() - self.stored_at)
+
+    def to_response(self, cache_status: str = "HIT") -> Response:
         response = Response(content=self.body, status_code=self.status)
         age = max(0, int(time.time() - self.stored_at))
         response.raw_headers = [
@@ -114,24 +123,28 @@ class CachedResponse:
         ] + [
             (b"content-length", str(len(self.body)).encode()),
             (b"age", str(age).encode()),
-            (b"x-cache", b"HIT"),
+            (b"x-cache", cache_status.encode()),
         ]
         return response
 
 
 @dataclass(frozen=True, slots=True)
 class CacheLookup:
-    """Where a response would be stored: the key's version and fingerprint."""
+    """Where a response would be stored (version and fingerprint) and what is there now."""
 
     route_name: str
     version: int
     fingerprint: str
-    hit: CachedResponse | None
+    hit: CachedResponse | None  # fresh: may be served
+    stale: CachedResponse | None = None  # past its TTL: only as a fallback
 
 
 class ResponseCache:
-    def __init__(self, redis: Redis, *, prefix: str, max_body_bytes: int, enabled: bool = True) -> None:
+    def __init__(
+        self, redis: Redis, *, prefix: str, max_body_bytes: int, enabled: bool = True, guard: RedisGuard = UNGUARDED
+    ) -> None:
         self._redis = redis
+        self._guard = guard
         self._prefix = prefix
         self.max_body_bytes = max_body_bytes
         self.enabled = enabled
@@ -166,34 +179,42 @@ class ResponseCache:
         if not self.enabled:
             return None
         fingerprint = self.fingerprint(route, request, principal)
+        async def fetch() -> tuple[int, bytes | None]:
+            current = int(await self._redis.get(self._version_key(route.name)) or 0)
+            value = await self._redis.get(self._entry_key(route.name, current, fingerprint)) if read else None
+            return current, value
+
         try:
-            version = int(await self._redis.get(self._version_key(route.name)) or 0)
-            raw = await self._redis.get(self._entry_key(route.name, version, fingerprint)) if read else None
+            version, raw = await self._guard.call(fetch)
         except (RedisError, OSError) as exc:
             self._warn("lookup", exc)
             return None
-        hit = None
+        entry = None
         if raw is not None:
             try:
-                hit = CachedResponse.loads(raw)
+                entry = CachedResponse.loads(raw)
             except (ValueError, KeyError, TypeError):
                 logger.warning("Discarding unreadable cache entry for '%s'", route.name)
-        return CacheLookup(route.name, version, fingerprint, hit)
+        if entry is not None and entry.age() >= (route.cache_ttl_seconds or 0):
+            return CacheLookup(route.name, version, fingerprint, hit=None, stale=entry)
+        return CacheLookup(route.name, version, fingerprint, hit=entry, stale=entry)
 
-    async def store(self, slot: CacheLookup, response: CachedResponse, ttl_seconds: int) -> None:
+    async def store(
+        self, slot: CacheLookup, response: CachedResponse, ttl_seconds: int, stale_seconds: int = 0
+    ) -> None:
         if len(response.body) > self.max_body_bytes:
             return
         try:
-            await self._redis.set(
-                self._entry_key(slot.route_name, slot.version, slot.fingerprint), response.dumps(), ex=ttl_seconds
-            )
+            key = self._entry_key(slot.route_name, slot.version, slot.fingerprint)
+            # Freshness itself is judged from stored_at; the TTL bounds the stale window.
+            await self._guard.call(lambda: self._redis.set(key, response.dumps(), ex=ttl_seconds + stale_seconds))
         except (RedisError, OSError) as exc:
             self._warn("store", exc)
 
     async def invalidate(self, route_name: str) -> int | None:
         """Make every cached response of ``route_name`` unreachable. Returns the new version."""
         try:
-            return int(await self._redis.incr(self._version_key(route_name)))
+            return int(await self._guard.call(lambda: self._redis.incr(self._version_key(route_name))))
         except (RedisError, OSError) as exc:
             self._warn("invalidation", exc)
             return None

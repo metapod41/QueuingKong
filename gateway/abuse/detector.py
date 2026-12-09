@@ -30,6 +30,7 @@ from redis.exceptions import RedisError
 
 from core.errors import error_response
 from gateway.rate_limiting.algorithms import seconds_ceil
+from gateway.resilience.redis_guard import UNGUARDED, RedisGuard
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +67,10 @@ class AbuseDetector:
         window_seconds: int,
         block_seconds: int,
         enabled: bool = True,
+        guard: RedisGuard = UNGUARDED,
     ) -> None:
         self._redis = redis
+        self._guard = guard
         self._prefix = prefix
         self._script = redis.register_script(STRIKE_LUA)
         self.threshold = threshold
@@ -91,7 +94,9 @@ class AbuseDetector:
             return 0.0
         try:
             blocked_ms = int(
-                await self._script(keys=list(self._keys(subject)), args=[self.threshold, self.window_ms, self.block_ms])
+                await self._guard.call(
+                    lambda: self._script(keys=list(self._keys(subject)), args=[self.threshold, self.window_ms, self.block_ms])
+                )
             )
         except (RedisError, OSError) as exc:
             self._warn(exc)
@@ -105,11 +110,14 @@ class AbuseDetector:
         """Raise ``ClientBlocked`` if any subject is currently blocked."""
         if not self.enabled or not subjects:
             return
-        try:
+        async def read_blocks() -> list:
             async with self._redis.pipeline(transaction=False) as pipe:
                 for subject in subjects:
                     pipe.pttl(self._keys(subject)[1])
-                remaining = await pipe.execute()
+                return await pipe.execute()
+
+        try:
+            remaining = await self._guard.call(read_blocks)
         except (RedisError, OSError) as exc:
             self._warn(exc)
             return

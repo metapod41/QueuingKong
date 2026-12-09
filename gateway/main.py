@@ -5,6 +5,7 @@ Run with ``python -m gateway.main`` or ``uvicorn gateway.main:app``.
 
 import logging
 import secrets
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -31,6 +32,9 @@ from gateway.caching.cache import ResponseCache
 from gateway.config import GatewaySettings, get_settings
 from gateway.load_balancing.health import HealthChecker
 from gateway.load_balancing.pool import UpstreamPool
+from gateway.resilience.circuit_breaker import BreakerSettings, CircuitBreaker
+from gateway.resilience.redis_guard import UNGUARDED, RedisGuard
+from gateway.resilience.registry import ResilienceRegistry
 from gateway.rate_limiting.algorithms import create_limiter
 from gateway.rate_limiting.service import RateLimitService, register_rate_limit_handlers
 from gateway.routes import router
@@ -71,7 +75,7 @@ def build_auth_service(settings: GatewaySettings, password_hasher: Argon2Hasher 
 
 
 def build_rate_limits(
-    settings: GatewaySettings, redis: Redis, clock: Callable[[], float] | None = None
+    settings: GatewaySettings, redis: Redis, clock: Callable[[], float] | None = None, guard: RedisGuard = UNGUARDED
 ) -> RateLimitService:
     return RateLimitService(
         create_limiter(settings.rate_limit_algorithm, redis, clock),
@@ -84,6 +88,7 @@ def build_rate_limits(
         register_ip=settings.rate_limit_register_ip,
         fail_open=settings.rate_limit_fail_open,
         enabled=settings.rate_limit_enabled,
+        guard=guard,
     )
 
 
@@ -111,7 +116,32 @@ def build_app(
         connect_timeout=settings.redis_connect_timeout_seconds,
         max_connections=settings.redis_max_connections,
     )
-    rate_limits = build_rate_limits(settings, redis, clock)
+    monotonic = clock or time.monotonic
+    resilience = ResilienceRegistry(
+        breakers_enabled=settings.circuit_breakers_enabled,
+        retries_enabled=settings.retries_enabled,
+        clock=monotonic,
+    )
+    redis_guard = UNGUARDED
+    if settings.redis_circuit_breaker_enabled:
+        # Consecutive failures only (the rate window is effectively disabled):
+        # a dependency on the hot path should be skipped as soon as it is clearly down.
+        redis_breaker = CircuitBreaker(
+            "redis",
+            BreakerSettings(
+                failure_threshold=settings.redis_circuit_failure_threshold,
+                failure_rate_threshold=1.0,
+                window_size=1000,
+                minimum_calls=1000,
+                recovery_timeout=settings.redis_circuit_recovery_seconds,
+                max_recovery_timeout=max(60.0, settings.redis_circuit_recovery_seconds),
+                half_open_max_calls=1,
+                success_threshold=1,
+            ),
+            monotonic,
+        )
+        redis_guard = RedisGuard(resilience.add_breaker(redis_breaker))
+    rate_limits = build_rate_limits(settings, redis, clock, redis_guard)
     pool = UpstreamPool(
         healthy_threshold=settings.health_check_healthy_threshold,
         unhealthy_threshold=settings.health_check_unhealthy_threshold,
@@ -122,6 +152,7 @@ def build_app(
         prefix=settings.cache_key_prefix,
         max_body_bytes=settings.cache_max_body_bytes,
         enabled=settings.cache_enabled,
+        guard=redis_guard,
     )
     abuse = AbuseDetector(
         redis,
@@ -130,6 +161,7 @@ def build_app(
         window_seconds=settings.abuse_window_seconds,
         block_seconds=settings.abuse_block_seconds,
         enabled=settings.abuse_detection_enabled,
+        guard=redis_guard,
     )
     pipeline = ProxyPipeline(
         auth=auth,
@@ -137,7 +169,9 @@ def build_app(
         abuse=abuse,
         cache=cache,
         pool=pool,
+        resilience=resilience,
         trusted_proxy_hops=settings.trusted_proxy_hops,
+        clock=monotonic,
     )
 
     @asynccontextmanager
@@ -207,6 +241,7 @@ def build_app(
     app.state.cache = cache
     app.state.abuse = abuse
     app.state.pipeline = pipeline
+    app.state.resilience = resilience
     app.state.proxy = None
     # Appended last: the gateway's own endpoints are matched first.
     app.router.routes.append(ProxyRoute(registry))

@@ -103,6 +103,16 @@ class GatewaySettings(BaseServiceSettings):
     abuse_block_seconds: int = Field(default=900, ge=10, le=604_800)
     abuse_key_prefix: str = Field(default="qk:abuse", pattern=r"^[A-Za-z0-9:_-]{1,32}$")
 
+    # Fault tolerance. Per-route breaker, retry and fallback settings live on each
+    # route; these switches turn the mechanisms on or off for the whole gateway.
+    circuit_breakers_enabled: bool = True
+    retries_enabled: bool = True
+    # Breaker around Redis (rate limits, cache, abuse): skip Redis entirely after
+    # this many consecutive failures, retrying after the recovery period.
+    redis_circuit_breaker_enabled: bool = True
+    redis_circuit_failure_threshold: int = Field(default=3, ge=1, le=100)
+    redis_circuit_recovery_seconds: float = Field(default=5.0, gt=0, le=300)
+
     @field_validator("jwt_secret_key", "bootstrap_admin_username", "bootstrap_admin_password", mode="before")
     @classmethod
     def _blank_means_unset(cls, value: object) -> object:

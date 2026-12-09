@@ -24,7 +24,7 @@ method and ``write_roles`` additionally restricts unsafe methods.
 """
 
 import re
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -74,6 +74,65 @@ class UpstreamInstance(BaseModel):
 _PREFIX_PATTERN = re.compile(rf"^(/{_SEGMENT})+$")
 
 
+class CircuitBreakerConfig(BaseModel):
+    """When to stop calling a failing service, and when to try again."""
+
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool = True
+    failure_threshold: int = Field(default=5, ge=1, le=1000, description="Consecutive failures that trip it")
+    failure_rate_threshold: float = Field(default=0.5, gt=0, le=1, description="Failure share of the window that trips it")
+    window_size: int = Field(default=20, ge=1, le=1000)
+    minimum_calls: int = Field(default=10, ge=1, le=1000, description="Calls in the window before the rate counts")
+    recovery_timeout_seconds: float = Field(default=10, gt=0, le=3600)
+    max_recovery_timeout_seconds: float = Field(default=120, gt=0, le=86_400)
+    half_open_max_calls: int = Field(default=1, ge=1, le=100)
+    success_threshold: int = Field(default=2, ge=1, le=100)
+    # Statuses counted as service failures (4xx are the client's fault and never count).
+    failure_status_codes: tuple[int, ...] = (500, 502, 503, 504)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "CircuitBreakerConfig":
+        if self.minimum_calls > self.window_size:
+            raise ValueError("minimum_calls cannot exceed window_size")
+        if self.max_recovery_timeout_seconds < self.recovery_timeout_seconds:
+            raise ValueError("max_recovery_timeout_seconds must be >= recovery_timeout_seconds")
+        if any(not 500 <= code <= 599 for code in self.failure_status_codes):
+            raise ValueError("failure_status_codes must be 5xx")
+        return self
+
+
+class RetryConfig(BaseModel):
+    """Retries are only ever made when they cannot duplicate a side effect (see resilience/retry.py)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    attempts: int = Field(default=2, ge=1, le=5, description="Total attempts including the first; 1 disables retries")
+    backoff_initial_ms: int = Field(default=50, ge=0, le=10_000)
+    backoff_max_ms: int = Field(default=1000, ge=0, le=60_000)
+    retry_on_status: tuple[int, ...] = (502, 503, 504)
+    budget_ratio: float = Field(default=0.2, ge=0, le=1, description="Max retries per request over a 10 s window")
+    budget_min_per_window: int = Field(default=3, ge=0, le=1000)
+
+    @field_validator("retry_on_status")
+    @classmethod
+    def _server_errors_only(cls, value: tuple[int, ...]) -> tuple[int, ...]:
+        if any(not 500 <= code <= 599 for code in value):
+            raise ValueError("retry_on_status must be 5xx codes")
+        return value
+
+
+class FallbackConfig(BaseModel):
+    """Static answer served when the service is unavailable (circuit open, no healthy
+    instance, or every attempt failed to get a response)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    status_code: int = Field(default=200, ge=200, le=599)
+    body: Any = None  # any JSON value
+    headers: dict[str, str] = Field(default_factory=dict)
+
+
 class ServiceRoute(BaseModel):
     # Frozen: a route is replaced, never edited in place, so a request that has
     # already resolved a route cannot see it change halfway through.
@@ -96,6 +155,16 @@ class ServiceRoute(BaseModel):
     # "user": one cache entry per caller (safe default for personalised data).
     # "shared": one entry for everyone; only for responses identical for all callers.
     cache_scope: CacheScope = "user"
+    # Keep entries this much longer than cache_ttl_seconds, to serve as a
+    # fallback (stale-if-error, RFC 5861) while the service is unavailable.
+    cache_stale_if_error_seconds: int | None = Field(default=None, ge=1, le=604_800)
+
+    # Fault tolerance
+    circuit_breaker: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
+    retry: RetryConfig = Field(default_factory=RetryConfig)
+    fallback: FallbackConfig | None = None
+    # Deadline for the whole exchange including retries and backoff. None: attempts x timeout.
+    total_timeout_seconds: float | None = Field(default=None, gt=0, le=600)
 
     # Secure by default: a route is private unless explicitly marked public.
     public: bool = False
@@ -121,6 +190,8 @@ class ServiceRoute(BaseModel):
         urls = [instance.url for instance in self.instances]
         if len(urls) != len(set(urls)):
             raise ValueError("instance URLs must be unique within a route")
+        if self.cache_stale_if_error_seconds is not None and self.cache_ttl_seconds is None:
+            raise ValueError("cache_stale_if_error_seconds needs cache_ttl_seconds")
         return self
 
     def instance_by_url(self, url: str) -> UpstreamInstance | None:
