@@ -666,6 +666,63 @@ Modelling decisions:
 - The first start against an empty registry seeds it from `GATEWAY_SERVICES`; after that the database wins. Concurrent first starts are safe: exactly one seeds and creates the bootstrap admin.
 - With a database configured, readiness includes a `database` check. When the database is unreachable, requests that need it get `503 Service temporarily unavailable` with `Retry-After: 5`, and liveness stays 200.
 
+## Concurrency (Brick 8)
+
+The gateway is one asyncio event loop per process. Everything it does is I/O (sockets to clients, upstreams, Redis and PostgreSQL), so a single thread can hold thousands of requests open at once, as long as **nothing blocks the loop** and **nothing grows without bound**. Brick 8 makes both properties explicit and measurable.
+
+### Request lifecycle
+
+```
+client -> uvicorn -> ProxyRoute.handle
+            |
+            +- admission.slot()         at most MAX_IN_FLIGHT_REQUESTS; FIFO queue of ADMISSION_QUEUE_SIZE,
+            |                           each waiting at most ADMISSION_QUEUE_TIMEOUT_MS; else 503 + Retry-After
+            +- ProxyPipeline.handle
+                 auth -> rate limit -> cache lookup
+                 +- single-flight      cache miss on a cacheable entry: one leader fetches, followers wait,
+                 |                     then read the cache (or fetch themselves after COALESCING_WAIT_SECONDS)
+                 +- race_disconnect(   the upstream call races the client's http.disconnect message;
+                 |    _call_upstream)  disconnect cancels the call -> 499 (logged, nothing sent)
+                 |      deadline       asyncio.timeout(remaining) around every attempt, backoff and
+                 |                     fallback; expiry -> 504
+                 +- stream response    admission slot and load-balancer lease held until the last byte
+```
+
+### Components
+
+| Component | Module | Role |
+|---|---|---|
+| `ConcurrencyLimiter` | `gateway/concurrency/limiter.py` | Admission control: counter plus FIFO queue of futures. Bounded queue and wait timeout turn overload into fast `503`s instead of unbounded latency. A slot handed to a waiter that is cancelled at the same moment is passed on, never lost. |
+| `race_disconnect` | `gateway/concurrency/cancellation.py` | Runs the upstream call and a watcher of the ASGI `receive` channel; whichever finishes first wins, the other is cancelled and awaited. |
+| `SingleFlight` | `gateway/concurrency/singleflight.py` | Per-process request coalescing for cacheable misses (thundering-herd protection). Stale flights are taken over after 30 s, so a stuck leader can't block a key forever. |
+| `LoopLagMonitor` | `gateway/concurrency/loop_monitor.py` | Sleeps 250 ms in a loop and records how late it wakes up. Lateness is time the loop spent running something else without yielding: blocking code. Exposed as p50/p99/max at `/admin/runtime`. |
+| `UpstreamClients` | `gateway/routing/proxy.py` | `UPSTREAM_CLIENT_SHARDS` independent httpx clients, used round-robin, with connection limits divided between them. |
+| Background logging | `core/logging.py` | Log records go to a bounded in-memory queue; a `QueueListener` thread writes them. A slow or blocked console never stalls the loop; when the queue is full, records are dropped and counted. |
+| Graceful shutdown | `core/server.py` | Uvicorn stops accepting, then gives in-flight requests `GRACEFUL_SHUTDOWN_SECONDS` before cancelling them. |
+
+### Shared state
+
+All of it lives on one event loop, so plain Python operations between two `await`s are atomic. The rules followed:
+
+- Check-then-act sequences must not `await` in between (limiter, single-flight, load-balancer leases).
+- Read-modify-write that spans an `await` takes a lock: `RegistrySynchronizer.reload()` runs under an `asyncio.Lock` and ignores snapshots older than the one already applied (two overlapping reloads could otherwise apply an older revision last).
+- asyncio primitives are bound to the loop they are first used on. The ones created at import or build time are created lazily per loop.
+- Cross-process state (rate limits, cache, abuse, breakers' Redis guard) stays in Redis and PostgreSQL. Brick 8's limits are per process.
+
+### Blocking work found and removed
+
+| Problem | How it was found | Fix |
+|---|---|---|
+| Logging to an undrained pipe blocked the loop (integration test hung) | Test timeout, then thread dumps | Background `QueueListener`, bounded queue |
+| Building the TLS context parsed the CA bundle on the loop (~0.4 s) | Loop monitor warning at startup | Built in `build_app`, before the loop starts |
+| `import sniffio` failing inside httpcore on every lock: a `sys.path` search per call, ~40% of CPU | cProfile under load | `sniffio` pinned in `requirements.txt`; startup warning if missing |
+| Keep-alive pool (20) smaller than concurrency: about one new TCP connection per request | cProfile (`ConnectEx` calls) | Default `UPSTREAM_MAX_KEEPALIVE_CONNECTIONS` = 100 |
+| One httpx client degrades as concurrency grows (all requests share one pool and its lock; the exact cost inside httpcore was not isolated) | Benchmark: one client vs eight | `UPSTREAM_CLIENT_SHARDS` |
+
+### Benchmarks
+
+`python scripts/benchmark.py` starts a test upstream and a gateway as separate processes and drives them with a raw-socket keep-alive load generator. Results and the exact method are written to [benchmarks/brick-08-concurrency.md](benchmarks/brick-08-concurrency.md). They are measured on one development machine, so compare scenarios with each other, not against other systems.
+
 ## Planned evolution
 
 | Brick | Architectural change |

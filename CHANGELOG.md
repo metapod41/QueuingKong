@@ -5,6 +5,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-11
+
+Brick 8: asynchronous programming and concurrency.
+
+### Added
+- `gateway/concurrency/` package:
+  - `ConcurrencyLimiter`: admission control for proxied requests, with a bounded FIFO queue, a per-request wait timeout and load shedding (`503 Gateway is overloaded; retry shortly`, `Retry-After: 1`). Safe against the race where a handed-over slot meets a cancellation.
+  - `race_disconnect`: cancels the upstream call when the client disconnects (recorded as `499`, nothing sent).
+  - `SingleFlight`: request coalescing; concurrent cache misses for one entry make one upstream call.
+  - `LoopLagMonitor`: event-loop lag percentiles and blocked-loop warnings.
+- Per-request deadline across all attempts, backoff and fallback (`asyncio.timeout`): the route's `total_timeout_seconds`, or `GATEWAY_REQUEST_TIMEOUT_SECONDS` (default 30 s, never shorter than the route's attempt timeout). Expiry cancels the upstream call and answers `504`.
+- Sharded upstream HTTP clients (`GATEWAY_UPSTREAM_CLIENT_SHARDS`, default 8) and a configurable keep-alive expiry.
+- `GET /admin/runtime`: admission, event-loop, coalescing, connection-pool, usage-buffer and background-task state.
+- Graceful shutdown period (`*_GRACEFUL_SHUTDOWN_SECONDS`, default 30) for every application.
+- `scripts/benchmark.py` and `scripts/bench_upstream.py`: reproducible concurrency benchmark with a raw-socket keep-alive load generator; results in `docs/benchmarks/`.
+- Startup warning when `sniffio` is missing.
+- Tests: limiter (FIFO, bounding, rejection, timeout, cancellation races), disconnect handling, single-flight, loop monitor, registry reload ordering, and end-to-end gateway concurrency (shedding, queue timeout, deadlines, coalescing, client disconnect releasing every resource).
+
+### Changed
+- Logging is written by a background thread from a bounded queue (records are dropped and counted when it is full), so slow log output can no longer block the event loop.
+- `GATEWAY_UPSTREAM_MAX_KEEPALIVE_CONNECTIONS` default is 100 (was 20). With 20, a gateway under more than 20 concurrent requests per service closed and reopened connections constantly.
+- `sniffio` added to `requirements.txt`: httpcore imports it on every lock it creates, and a failed import searches `sys.path` each time (about 40% of gateway CPU under load, measured with cProfile).
+- The TLS context is built before the event loop starts (it blocked the loop for about 0.4 s at startup).
+- `RegistrySynchronizer.reload()` is serialised and never applies an older revision over a newer one.
+
+### Fixed
+- The process integration test could hang: child processes wrote logs into a pipe nobody read.
+
 ## [0.7.0] - 2026-12-10
 
 Brick 7: PostgreSQL and database engineering.

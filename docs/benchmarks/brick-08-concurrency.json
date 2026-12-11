@@ -1,0 +1,185 @@
+[
+  {
+    "scenario": "direct to upstream, 50 ms async work",
+    "concurrency": 1,
+    "requests": 109,
+    "rps": 18.1,
+    "mean_ms": 55.3,
+    "p50_ms": 61.3,
+    "p95_ms": 64.0,
+    "p99_ms": 64.6,
+    "statuses": {
+      "200": 109
+    }
+  },
+  {
+    "scenario": "direct to upstream, 50 ms async work",
+    "concurrency": 10,
+    "requests": 1100,
+    "rps": 182.1,
+    "mean_ms": 54.9,
+    "p50_ms": 60.6,
+    "p95_ms": 63.7,
+    "p99_ms": 64.5,
+    "statuses": {
+      "200": 1100
+    }
+  },
+  {
+    "scenario": "direct to upstream, 50 ms async work",
+    "concurrency": 50,
+    "requests": 4210,
+    "rps": 693.4,
+    "mean_ms": 72.0,
+    "p50_ms": 75.3,
+    "p95_ms": 82.0,
+    "p99_ms": 121.2,
+    "statuses": {
+      "200": 4210
+    }
+  },
+  {
+    "scenario": "through gateway, ONE upstream client, 50 ms work",
+    "concurrency": 10,
+    "requests": 837,
+    "rps": 136.8,
+    "mean_ms": 72.4,
+    "p50_ms": 68.6,
+    "p95_ms": 100.9,
+    "p99_ms": 124.4,
+    "statuses": {
+      "200": 837
+    }
+  },
+  {
+    "scenario": "through gateway, ONE upstream client, 50 ms work",
+    "concurrency": 50,
+    "requests": 291,
+    "rps": 43.4,
+    "mean_ms": 1023.7,
+    "p50_ms": 749.0,
+    "p95_ms": 2877.3,
+    "p99_ms": 4479.6,
+    "statuses": {
+      "200": 291
+    }
+  },
+  {
+    "scenario": "through gateway, 50 ms async work",
+    "concurrency": 1,
+    "requests": 95,
+    "rps": 15.7,
+    "mean_ms": 63.5,
+    "p50_ms": 62.8,
+    "p95_ms": 79.2,
+    "p99_ms": 79.6,
+    "statuses": {
+      "200": 95
+    }
+  },
+  {
+    "scenario": "through gateway, 50 ms async work",
+    "concurrency": 10,
+    "requests": 622,
+    "rps": 101.8,
+    "mean_ms": 97.7,
+    "p50_ms": 93.6,
+    "p95_ms": 134.5,
+    "p99_ms": 174.6,
+    "statuses": {
+      "200": 622
+    }
+  },
+  {
+    "scenario": "through gateway, 50 ms async work",
+    "concurrency": 50,
+    "requests": 857,
+    "rps": 137.7,
+    "mean_ms": 358.6,
+    "p50_ms": 345.3,
+    "p95_ms": 468.8,
+    "p99_ms": 682.3,
+    "statuses": {
+      "200": 857
+    }
+  },
+  {
+    "scenario": "through gateway, 50 ms async work",
+    "concurrency": 200,
+    "requests": 334,
+    "rps": 43.1,
+    "mean_ms": 2440.8,
+    "p50_ms": 1997.4,
+    "p95_ms": 5320.0,
+    "p99_ms": 6461.2,
+    "statuses": {
+      "200": 334
+    }
+  },
+  {
+    "scenario": "through gateway, 0 ms work (gateway overhead)",
+    "concurrency": 1,
+    "requests": 894,
+    "rps": 149.0,
+    "mean_ms": 6.7,
+    "p50_ms": 6.4,
+    "p95_ms": 8.9,
+    "p99_ms": 10.4,
+    "statuses": {
+      "200": 894
+    }
+  },
+  {
+    "scenario": "through gateway, 0 ms work (gateway overhead)",
+    "concurrency": 50,
+    "requests": 953,
+    "rps": 154.4,
+    "mean_ms": 320.2,
+    "p50_ms": 295.7,
+    "p95_ms": 446.0,
+    "p99_ms": 551.8,
+    "statuses": {
+      "200": 953
+    }
+  },
+  {
+    "scenario": "through gateway, 50 ms BLOCKING upstream",
+    "concurrency": 10,
+    "requests": 121,
+    "rps": 19.4,
+    "mean_ms": 507.6,
+    "p50_ms": 510.5,
+    "p95_ms": 558.2,
+    "p99_ms": 561.4,
+    "statuses": {
+      "200": 121
+    }
+  },
+  {
+    "scenario": "gateway limit 50 in flight, no queue, 100 ms work",
+    "concurrency": 200,
+    "requests": 6921,
+    "rps": 1104.9,
+    "mean_ms": 173.3,
+    "p50_ms": 139.3,
+    "p95_ms": 236.3,
+    "p99_ms": 859.3,
+    "statuses": {
+      "200": 338,
+      "503": 6583
+    }
+  },
+  {
+    "scenario": "gateway limit 50 in flight, queue, 100 ms work",
+    "concurrency": 200,
+    "requests": 910,
+    "rps": 129.5,
+    "mean_ms": 1297.7,
+    "p50_ms": 1248.9,
+    "p95_ms": 1541.9,
+    "p99_ms": 1557.2,
+    "statuses": {
+      "200": 910
+    }
+  }
+]

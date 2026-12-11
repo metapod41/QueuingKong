@@ -1,5 +1,7 @@
 """Admin endpoints for traffic management: response cache, abuse blocks, circuit breakers."""
 
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel
 
@@ -60,3 +62,29 @@ async def reset_circuit(name: str, request: Request) -> CircuitStatus:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"No circuit named '{name}'")
     breaker.reset()
     return CircuitStatus(**breaker.snapshot())
+
+
+@router.get("/runtime", summary="Concurrency, event-loop and connection-pool state")
+async def runtime(request: Request) -> dict:
+    """A live view of this gateway process (each instance reports its own)."""
+    state = request.app.state
+    settings = state.settings
+    flights = state.pipeline.flights
+    return {
+        "admission": state.admission.snapshot(),
+        "event_loop": state.loop_monitor.snapshot() if state.loop_monitor else None,
+        "request_coalescing": flights.snapshot() if flights else None,
+        "upstream_pool": {
+            "client_shards": len(state.proxy.clients),
+            "max_connections": settings.upstream_max_connections,
+            "max_keepalive_connections": settings.upstream_max_keepalive_connections,
+            "keepalive_expiry_seconds": settings.upstream_keepalive_expiry_seconds,
+            "in_flight_by_service": {
+                route.name: state.pool.in_flight(route) for route in state.service_registry.list()
+            },
+        },
+        "usage_buffer": {"pending": state.usage.pending, "dropped": state.usage.dropped},
+        "background_tasks": sorted(
+            t.get_name() for t in asyncio.all_tasks() if not t.get_name().startswith(("Task-", "anyio"))
+        ),
+    }

@@ -175,11 +175,32 @@ class RegistrySynchronizer:
         self._interval = interval
         self._revision: int | None = None
         self._task: asyncio.Task[None] | None = None
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
 
     async def reload(self) -> None:
-        revision, routes = await self._store.load()
-        self._registry.replace_all(routes)
-        self._revision = revision
+        """Load the store and apply it, unless a newer revision is already applied.
+
+        Reloads can overlap: the background loop and an admin request on the
+        same gateway. Without care, a slow load of revision 4 could finish
+        *after* a fast load of revision 5 and put old routes back. Loads are
+        serialised by a lock, and a snapshot older than the applied one is
+        discarded.
+        """
+        async with self._get_lock():
+            revision, routes = await self._store.load()
+            if self._revision is not None and revision < self._revision:
+                return
+            self._registry.replace_all(routes)
+            self._revision = revision
+
+    def _get_lock(self) -> asyncio.Lock:
+        # asyncio locks belong to one event loop; the same app can be started
+        # again on a new loop (tests, reloads), so make one per loop.
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock, self._lock_loop = asyncio.Lock(), loop
+        return self._lock
 
     async def sync_once(self) -> bool:
         """Reload if the store changed since the last load. Returns True if it reloaded."""

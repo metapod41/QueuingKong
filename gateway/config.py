@@ -44,7 +44,7 @@ class GatewaySettings(BaseServiceSettings):
     upstream_timeout_seconds: float = Field(default=10.0, gt=0, le=300)
     upstream_connect_timeout_seconds: float = Field(default=3.0, gt=0, le=60)
     upstream_max_connections: int = Field(default=100, ge=1, le=10_000)
-    upstream_max_keepalive_connections: int = Field(default=20, ge=0, le=10_000)
+    upstream_max_keepalive_connections: int = Field(default=100, ge=0, le=10_000)
 
     # Authentication
     # Signing key for access tokens. Required outside development and testing;
@@ -121,6 +121,29 @@ class GatewaySettings(BaseServiceSettings):
     usage_flush_interval_seconds: float = Field(default=2.0, ge=0.1, le=60)
     usage_batch_size: int = Field(default=500, ge=1, le=10_000)
     usage_buffer_limit: int = Field(default=10_000, ge=100, le=1_000_000)
+
+    # Concurrency and load shedding (proxied traffic)
+    # At most this many requests are in flight (until their responses finish
+    # streaming); up to admission_queue_size more wait FIFO, each for at most
+    # admission_queue_timeout_ms; everything beyond gets 503 at once.
+    max_in_flight_requests: int = Field(default=1000, ge=1, le=100_000)
+    admission_queue_size: int = Field(default=500, ge=0, le=100_000)
+    admission_queue_timeout_ms: int = Field(default=1000, ge=0, le=60_000)
+    # Deadline for routes without total_timeout_seconds (never shorter than the
+    # route's own attempt timeout).
+    request_timeout_seconds: float = Field(default=30.0, gt=0, le=600)
+    # Concurrent cache misses for the same entry wait for one upstream fetch.
+    request_coalescing_enabled: bool = True
+    coalescing_wait_seconds: float = Field(default=5.0, gt=0, le=60)
+    # Independent upstream HTTP clients (connection pools), used round-robin.
+    # One client contends under high concurrency (measured in Brick 8);
+    # connection limits are split evenly between them.
+    upstream_client_shards: int = Field(default=8, ge=1, le=64)
+    # Idle upstream connections are closed after this long.
+    upstream_keepalive_expiry_seconds: float = Field(default=5.0, ge=0, le=300)
+    # Event-loop lag monitoring (detects blocking code).
+    loop_monitor_enabled: bool = True
+    loop_lag_warning_ms: float = Field(default=100.0, gt=0, le=60_000)
 
     # Fault tolerance. Per-route breaker, retry and fallback settings live on each
     # route; these switches turn the mechanisms on or off for the whole gateway.

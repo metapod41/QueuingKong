@@ -51,9 +51,11 @@ Proxied requests get exactly the service's responses (status, headers, body), do
 | `403` | Authenticated, but missing a role the route requires |
 | `429` | Rate limit exceeded, or the client is temporarily blocked after repeated violations. Includes `Retry-After` |
 | `404` | No registered prefix matches the path |
+| `499` | Not sent: recorded in logs and usage when the client disconnected before the response started. The upstream call is cancelled. |
 | `502` | Every attempt failed to reach an instance, or got a malformed response (after any retries) |
 | `503` | The gateway's database is unreachable (`Service temporarily unavailable`, `Retry-After: 5`), the service's circuit breaker is open ("temporarily unavailable", `Retry-After` = time until the next probe), the service is at its concurrency cap (`Retry-After: 1`), it has no healthy instances (`Retry-After: 5`), the gateway's connection pool is exhausted, or the gateway is still starting |
-| `504` | The service didn't respond within the route's timeout |
+| `503` | `Gateway is overloaded; retry shortly` with `Retry-After: 1`: the gateway is at `GATEWAY_MAX_IN_FLIGHT_REQUESTS` and its admission queue is full, or the request waited longer than `GATEWAY_ADMISSION_QUEUE_TIMEOUT_MS` |
+| `504` | The service didn't respond within the route's timeout, or the request's overall deadline (`total_timeout_seconds` or `GATEWAY_REQUEST_TIMEOUT_SECONDS`) expired |
 
 ### Headers added to upstream requests
 
@@ -192,6 +194,15 @@ Requires the `admin` role.
 |---|---|---|---|
 | `GET` | `/admin/circuits` | `200` per breaker: `name`, `state` (`closed`/`open`/`half_open`), `consecutive_failures`, `window_calls`, `window_failure_rate`, `retry_after_seconds`, `current_recovery_timeout_seconds`, `times_opened`. Route breakers appear after their first request; `redis` is always listed. | |
 | `POST` | `/admin/circuits/{name}/reset` | `200` the breaker, now closed | `404` | Registrations are in memory: they're lost on restart and not shared between gateway instances (persistence comes in Brick 7).
+
+
+### Admin: runtime
+
+Requires the `admin` role.
+
+| Method | Path | Success |
+|---|---|---|
+| `GET` | `/admin/runtime` | `200` with this process's concurrency state. `admission`: `limit`, `in_use`, `waiting`, `max_waiting`, `admitted`, `rejected`, `timed_out`, `peak_in_use`, `peak_waiting`. `event_loop`: `samples`, `current_ms`, `p50_ms`, `p99_ms`, `max_ms`, `blocked_events`, `warn_threshold_ms` (`null` when the monitor is off). `request_coalescing`: `in_flight`, `led`, `coalesced`. `upstream_pool`: limits, shard count and `in_flight_by_service`. `usage_buffer` and `background_tasks`. |
 
 ## User Service (`:8001`)
 

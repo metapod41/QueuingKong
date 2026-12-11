@@ -29,6 +29,9 @@ from gateway.auth.tokens import TokenService
 from gateway.abuse.detector import AbuseDetector
 from gateway.abuse.hooks import register_abuse_hooks
 from gateway.caching.cache import ResponseCache
+from gateway.concurrency.limiter import ConcurrencyLimiter, register_concurrency_handlers
+from gateway.concurrency.loop_monitor import LoopLagMonitor
+from gateway.concurrency.singleflight import SingleFlight
 from gateway.config import GatewaySettings, get_settings
 from gateway.load_balancing.health import HealthChecker
 from gateway.load_balancing.pool import UpstreamPool
@@ -39,7 +42,7 @@ from gateway.rate_limiting.algorithms import create_limiter
 from gateway.rate_limiting.service import RateLimitService, register_rate_limit_handlers
 from gateway.routes import router
 from gateway.routing.admin import router as admin_router
-from gateway.routing.proxy import ReverseProxy, create_upstream_client
+from gateway.routing.proxy import ReverseProxy, create_upstream_clients, shared_ssl_context
 from gateway.routing.pipeline import ProxyPipeline
 from gateway.routing.registry import ServiceRegistry
 from gateway.routing.route import ProxyRoute
@@ -61,6 +64,27 @@ def _jwt_secret(settings: GatewaySettings) -> str:
     # and are not accepted by any other gateway instance.
     logger.warning("GATEWAY_JWT_SECRET_KEY is not set; using a random per-process signing key")
     return secrets.token_urlsafe(48)
+
+
+def warn_if_sniffio_missing() -> bool:
+    """Warn when ``sniffio`` is not installed; return whether it is.
+
+    httpcore 1.0.x runs ``import sniffio`` inside a function every time it
+    creates a lock (several times per proxied request). A failed import is not
+    cached, so without sniffio each request searches every ``sys.path`` entry
+    on disk. Profiling in Brick 8 measured this as about 40% of gateway CPU.
+    Newer anyio releases no longer pull sniffio in, so it is pinned in
+    requirements.txt and checked here in case an environment skipped it.
+    """
+    try:
+        import sniffio  # noqa: F401
+    except ImportError:
+        logger.warning(
+            "sniffio is not installed; httpcore will search sys.path on every upstream request "
+            "(large throughput loss). Install requirements.txt."
+        )
+        return False
+    return True
 
 
 def build_auth_service(
@@ -120,6 +144,11 @@ def build_app(
     ``database_engine`` injects a database (otherwise GATEWAY_DATABASE_URL decides).
     """
     settings = settings or get_settings()
+    # Build the shared TLS context now, before any event loop runs: it parses the
+    # whole CA bundle synchronously (~0.4 s), which the loop-lag monitor caught
+    # blocking the event loop when it happened lazily during startup.
+    shared_ssl_context()
+    warn_if_sniffio_missing()
     # The configured routes validate (and serve) until the store has been loaded at startup.
     registry = ServiceRegistry(settings.services)
     storage: Storage = build_storage(settings, database_engine)
@@ -195,7 +224,17 @@ def build_app(
         resilience=resilience,
         trusted_proxy_hops=settings.trusted_proxy_hops,
         clock=monotonic,
+        default_deadline=settings.request_timeout_seconds,
+        flights=SingleFlight() if settings.request_coalescing_enabled else None,
+        coalesce_wait=settings.coalescing_wait_seconds,
     )
+    admission = ConcurrencyLimiter(
+        "gateway",
+        settings.max_in_flight_requests,
+        max_waiting=settings.admission_queue_size,
+        wait_timeout=settings.admission_queue_timeout_ms / 1000,
+    )
+    loop_monitor = LoopLagMonitor(warn_ms=settings.loop_lag_warning_ms) if settings.loop_monitor_enabled else None
 
     @asynccontextmanager
     async def resources(app: FastAPI) -> AsyncIterator[None]:
@@ -208,6 +247,8 @@ def build_app(
         if storage.engine is not None:
             registry_sync.start()
         usage.start()
+        if loop_monitor is not None:
+            loop_monitor.start()
         if settings.rate_limit_enabled:
             where = describe_redis_url(settings.redis_url) if owns_redis else "injected client"
             if await redis_is_available(redis):
@@ -219,8 +260,9 @@ def build_app(
             await auth.ensure_bootstrap_admin(
                 settings.bootstrap_admin_username, settings.bootstrap_admin_password.get_secret_value()
             )
-        async with create_upstream_client(settings, upstream_transport) as client:
-            app.state.proxy = ReverseProxy(client, settings)
+        async with create_upstream_clients(settings, upstream_transport) as clients:
+            app.state.proxy = ReverseProxy(clients, settings)
+            client = clients.primary  # health checks
             for route in registry.list():
                 access = "public" if route.public else "authenticated"
                 targets = ", ".join(instance.url for instance in route.instances)
@@ -245,6 +287,8 @@ def build_app(
                 app.state.proxy = None
                 await usage.stop()  # flushes buffered usage records
                 await registry_sync.stop()
+                if loop_monitor is not None:
+                    await loop_monitor.stop()
                 if owns_redis:
                     await redis.aclose()
                 if storage.owns_engine:
@@ -271,6 +315,7 @@ def build_app(
     register_rate_limit_handlers(app)
     register_abuse_hooks(app)  # after the handlers it wraps
     register_database_handlers(app)
+    register_concurrency_handlers(app)
     app.state.service_registry = registry
     app.state.auth = auth
     app.state.redis = redis
@@ -284,6 +329,8 @@ def build_app(
     app.state.route_store = storage.routes
     app.state.registry_sync = registry_sync
     app.state.usage = usage
+    app.state.admission = admission
+    app.state.loop_monitor = loop_monitor
     app.state.proxy = None
     # Appended last: the gateway's own endpoints are matched first.
     app.router.routes.append(ProxyRoute(registry))

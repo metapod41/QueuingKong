@@ -50,6 +50,9 @@ class BaseServiceSettings(BaseSettings):
     port: Port = 8000
     log_level: LogLevel = "INFO"
     reload: bool = False
+    # On SIGTERM, stop accepting connections but let in-flight requests finish
+    # for up to this long before shutting down (zero-downtime deploys).
+    graceful_shutdown_seconds: float = Field(default=30.0, ge=0, le=600)
 
     @field_validator("log_level", mode="before")
     @classmethod

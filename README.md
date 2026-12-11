@@ -9,7 +9,7 @@ QueuingKong combines two systems:
 
 The core gateway and queue logic (routing, rate limiting, load balancing, circuit breaking, queueing, scheduling, worker coordination) is implemented in this repository rather than delegated to existing frameworks. FastAPI, Redis, PostgreSQL, Docker and Prometheus are used as supporting infrastructure.
 
-> **Status:** Brick 7 of 20 (PostgreSQL persistence). The gateway authenticates callers, enforces RBAC and Redis-backed rate limits, load-balances across healthy instances, caches responses, blocks abusive clients and tolerates failures. Users, API keys, the service registry and API usage history now live in PostgreSQL (SQLAlchemy 2 async + Alembic), shared by every gateway instance and kept across restarts. Async concurrency controls arrive in Brick 8. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
+> **Status:** Brick 8 of 20 (async concurrency). The gateway authenticates callers, enforces RBAC and Redis-backed rate limits, load-balances across healthy instances, caches responses, blocks abusive clients, tolerates failures and persists its state in PostgreSQL. It now also bounds its own concurrency (admission control with a bounded queue and load shedding), enforces per-request deadlines, cancels upstream work when clients disconnect, coalesces identical cache misses, monitors event-loop lag and keeps logging off the event loop. Benchmarks: [docs/benchmarks](docs/benchmarks/brick-08-concurrency.md). See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
 
 ## Architecture (current)
 
@@ -99,6 +99,12 @@ pytest -m redis              # algorithm tests against a real Redis (skipped if 
 pytest -m postgres           # repository, migration and persistence tests on real PostgreSQL
 ```
 
+Benchmark (starts its own upstream and gateway on ports 9300/9301, about 2 minutes):
+
+```bash
+python scripts/benchmark.py --duration 6
+```
+
 ## Project layout
 
 ```
@@ -118,6 +124,7 @@ QueuingKong/
 │   ├── abuse/               #   Strike-based temporary blocking
 │   ├── resilience/          #   Circuit breakers, retry policy, Redis guard
 │   ├── usage/               #   Batched API usage recording
+│   ├── concurrency/         #   Admission limiter, cancellation, request coalescing, loop-lag monitor
 │   └── routing/             #   Registry, proxy route, request pipeline, reverse proxy, admin API
 ├── database/                # ORM models, engine/sessions, Alembic migrations
 ├── services/
@@ -126,7 +133,9 @@ QueuingKong/
 │   └── notification_service/# Notifications (port 8003)
 ├── scripts/
 │   ├── run_all.py           # Dev launcher for all applications
-│   └── build_notes.py       # Renders notes/src/*.md to PDF
+│   ├── build_notes.py       # Renders notes/src/*.md to PDF
+│   ├── benchmark.py         # Concurrency benchmark (writes docs/benchmarks/)
+│   └── bench_upstream.py    # Minimal upstream used by the benchmark
 ├── notes/                   # Per-brick interview notes (PDF + Markdown source)
 ├── tests/
 ├── docs/                    # Architecture, configuration and API docs
@@ -147,6 +156,6 @@ QueuingKong/
 | Phase | Bricks |
 |---|---|
 | 1. Backend foundation & gateway | ✅ 1 Foundation · ✅ 2 Reverse proxy · ✅ 3 Auth · ✅ 4 Rate limiting · ✅ 5 Load balancing |
-| 2. Reliability | ✅ 6 Circuit breaker · ✅ 7 PostgreSQL · 8 Concurrency · 9 Analytics & logging |
+| 2. Reliability | ✅ 6 Circuit breaker · ✅ 7 PostgreSQL · ✅ 8 Concurrency · 9 Analytics & logging |
 | 3. Job queue & workers | 10 Message queue · 11 Queue engine · 12 Workers · 13 Retries & DLQ · 14 Scheduling · 15 Reliability |
 | 4. Production | 16 Docker · 17 Monitoring · 18 Testing & performance · 19 Security · 20 Deployment |

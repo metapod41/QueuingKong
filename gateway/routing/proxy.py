@@ -245,10 +245,14 @@ class UpstreamStreamingResponse(StreamingResponse):
 
 
 class ReverseProxy:
-    def __init__(self, client: httpx.AsyncClient, settings: GatewaySettings) -> None:
-        self._client = client
+    def __init__(self, clients: "httpx.AsyncClient | UpstreamClients", settings: GatewaySettings) -> None:
+        self._clients = clients if isinstance(clients, UpstreamClients) else UpstreamClients([clients])
         self._default_timeout = settings.upstream_timeout_seconds
         self._connect_timeout = settings.upstream_connect_timeout_seconds
+
+    @property
+    def clients(self) -> "UpstreamClients":
+        return self._clients
 
     def _timeout_for(self, match: RouteMatch, cap: float | None = None) -> httpx.Timeout:
         total = match.route.timeout_seconds or self._default_timeout
@@ -280,7 +284,8 @@ class ReverseProxy:
         # limits that bound this buffer arrive in Brick 19.
         body = await request.body()
 
-        upstream_request = self._client.build_request(
+        client = self._clients.pick()
+        upstream_request = client.build_request(
             request.method,
             url,
             headers=build_upstream_headers(request, match, principal),
@@ -289,7 +294,7 @@ class ReverseProxy:
         )
 
         try:
-            upstream = await self._client.send(upstream_request, stream=True)
+            upstream = await client.send(upstream_request, stream=True)
         except httpx.PoolTimeout:
             logger.warning("Connection pool exhausted for '%s' (%s %s)", route.name, request.method, route.prefix)
             await on_finish(Outcome.POOL_EXHAUSTED, None)
@@ -333,19 +338,75 @@ def shared_ssl_context() -> ssl.SSLContext:
     return httpx.create_ssl_context()
 
 
+class UpstreamClients:
+    """A few independent HTTP clients, picked round-robin per request.
+
+    Measured in Brick 8: one ``httpx.AsyncClient`` shared by many concurrent
+    requests contends on its connection pool. Against an instant upstream it
+    went from 248 req/s at concurrency 1 to 62 req/s at concurrency 50; eight
+    clients sharing the same load reached 232 req/s. Each shard has its own
+    pool (and 1/N of the connection limits), so contention drops while every
+    connection is still pooled and reused.
+    """
+
+    def __init__(self, clients: list[httpx.AsyncClient]) -> None:
+        if not clients:
+            raise ValueError("at least one client is required")
+        self._clients = clients
+        self._next = 0
+
+    def pick(self) -> httpx.AsyncClient:
+        client = self._clients[self._next % len(self._clients)]
+        self._next += 1
+        return client
+
+    @property
+    def primary(self) -> httpx.AsyncClient:
+        return self._clients[0]
+
+    def __len__(self) -> int:
+        return len(self._clients)
+
+    async def __aenter__(self) -> "UpstreamClients":
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        for client in self._clients:
+            await client.aclose()
+
+
+def create_upstream_clients(
+    settings: GatewaySettings, transport: httpx.AsyncBaseTransport | None = None
+) -> UpstreamClients:
+    shards = settings.upstream_client_shards if transport is None else 1  # test transports: one is enough
+    max_connections = -(-settings.upstream_max_connections // shards)  # ceiling division
+    max_keepalive = -(-settings.upstream_max_keepalive_connections // shards)
+    return UpstreamClients(
+        [_client(settings, transport, max_connections, max_keepalive) for _ in range(shards)]
+    )
+
+
 def create_upstream_client(
     settings: GatewaySettings, transport: httpx.AsyncBaseTransport | None = None
 ) -> httpx.AsyncClient:
-    """One shared client per gateway process, so connections are pooled and reused.
+    """A single client with the full connection limits."""
+    return _client(
+        settings, transport, settings.upstream_max_connections, settings.upstream_max_keepalive_connections
+    )
 
-    Creating a client per request would pay a TCP (and TLS) handshake on every
-    call and could exhaust ephemeral ports under load.
+
+def _client(
+    settings: GatewaySettings, transport: httpx.AsyncBaseTransport | None, max_connections: int, max_keepalive: int
+) -> httpx.AsyncClient:
+    """Clients are long-lived and pooled: creating one per request would pay a TCP
+    (and TLS) handshake on every call and could exhaust ephemeral ports under load.
     """
     return httpx.AsyncClient(
         transport=transport,
         limits=httpx.Limits(
-            max_connections=settings.upstream_max_connections,
-            max_keepalive_connections=settings.upstream_max_keepalive_connections,
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive,
+            keepalive_expiry=settings.upstream_keepalive_expiry_seconds,
         ),
         timeout=settings.upstream_timeout_seconds,
         verify=shared_ssl_context(),

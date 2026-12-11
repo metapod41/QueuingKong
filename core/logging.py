@@ -9,8 +9,11 @@ Brick 9 replaces the text format with structured JSON; only this module will
 need to change.
 """
 
+import atexit
 import logging
 import logging.config
+import logging.handlers
+import queue
 from typing import Any
 
 LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(service)-20s | %(name)s | %(message)s"
@@ -69,6 +72,55 @@ def build_logging_config(service_name: str, level: str) -> dict[str, Any]:
     }
 
 
-def configure_logging(service_name: str, level: str) -> None:
-    """Apply the logging configuration to the running process."""
+class DroppingQueueHandler(logging.handlers.QueueHandler):
+    """Hands records to a background thread; never blocks the caller.
+
+    Writing a log line is synchronous I/O. In an async server, a slow or
+    blocked stdout (a stuck log collector, a full pipe) would freeze the
+    event loop and every request on it. This was observed in this project:
+    an integration test that never drained its child processes' stdout pipe
+    made the gateway hang once enough log lines had been written. The queue is
+    bounded: if the writer can't keep up, new records are dropped and counted
+    rather than blocking or growing memory without limit.
+    """
+
+    dropped = 0
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        try:
+            self.queue.put_nowait(record)
+        except queue.Full:
+            DroppingQueueHandler.dropped += 1
+
+
+_listener: logging.handlers.QueueListener | None = None
+LOG_QUEUE_SIZE = 10_000
+
+
+def _stop_listener() -> None:
+    global _listener
+    if _listener is not None:
+        _listener.stop()  # flushes everything still queued
+        _listener = None
+
+
+def configure_logging(service_name: str, level: str, *, background: bool = True) -> None:
+    """Apply the logging configuration to the running process.
+
+    With ``background`` (the default), the real handlers run in a
+    ``QueueListener`` thread and the application only enqueues records.
+    """
+    global _listener
     logging.config.dictConfig(build_logging_config(service_name, level))
+    if not background:
+        return
+    root = logging.getLogger()
+    handlers = list(root.handlers)
+    _stop_listener()
+    log_queue: queue.Queue[logging.LogRecord] = queue.Queue(maxsize=LOG_QUEUE_SIZE)
+    root.handlers = [DroppingQueueHandler(log_queue)]
+    _listener = logging.handlers.QueueListener(log_queue, *handlers, respect_handler_level=True)
+    _listener.start()
+
+
+atexit.register(_stop_listener)

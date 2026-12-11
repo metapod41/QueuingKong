@@ -33,12 +33,11 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _wait_for_health(url: str, process: subprocess.Popen[bytes]) -> httpx.Response:
+def _wait_for_health(url: str, process: subprocess.Popen[bytes], log: Path) -> httpx.Response:
     deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            output = process.stdout.read().decode(errors="replace") if process.stdout else ""
-            pytest.fail(f"Process exited early with code {process.returncode}:\n{output}")
+            pytest.fail(f"Process exited early with code {process.returncode}:\n{log.read_text(errors='replace')}")
         try:
             return httpx.get(url, timeout=1.0)
         except httpx.TransportError:
@@ -47,7 +46,7 @@ def _wait_for_health(url: str, process: subprocess.Popen[bytes]) -> httpx.Respon
 
 
 @pytest.mark.integration
-def test_all_applications_run_as_independent_processes() -> None:
+def test_all_applications_run_as_independent_processes(tmp_path: Path) -> None:
     ports = {module: _free_port() for module, _, _ in APPLICATIONS}
     gateway_port = ports["gateway.main"]
     upstreams = {
@@ -65,6 +64,7 @@ def test_all_applications_run_as_independent_processes() -> None:
 
     processes: list[subprocess.Popen[bytes]] = []
     endpoints: list[tuple[str, str]] = []
+    logs: list[Path] = []
     try:
         for module, prefix, service_name in APPLICATIONS:
             env = {**os.environ, f"{prefix}PORT": str(ports[module]), f"{prefix}ENVIRONMENT": "testing"}
@@ -73,19 +73,24 @@ def test_all_applications_run_as_independent_processes() -> None:
                 env["GATEWAY_JWT_SECRET_KEY"] = "integration-test-signing-key-0123456789"
                 env["GATEWAY_BOOTSTRAP_ADMIN_USERNAME"] = "root"
                 env["GATEWAY_BOOTSTRAP_ADMIN_PASSWORD"] = "integration-pass-01"
+            # Output goes to a file, never to an undrained PIPE: once a pipe's
+            # buffer fills, the child's next log write blocks, and in an async
+            # server that freezes the whole event loop (this happened).
+            log = tmp_path / f"{module}.log"
+            logs.append(log)
             processes.append(
                 subprocess.Popen(
                     [sys.executable, "-m", module],
                     cwd=PROJECT_ROOT,
                     env=env,
-                    stdout=subprocess.PIPE,
+                    stdout=log.open("wb"),
                     stderr=subprocess.STDOUT,
                 )
             )
             endpoints.append((f"http://127.0.0.1:{ports[module]}/health", service_name))
 
-        for process, (url, service_name) in zip(processes, endpoints, strict=True):
-            response = _wait_for_health(url, process)
+        for process, (url, service_name), log in zip(processes, endpoints, logs, strict=True):
+            response = _wait_for_health(url, process, log)
             assert response.status_code == 200
             assert response.json()["service"] == service_name
             assert response.json()["environment"] == "testing"

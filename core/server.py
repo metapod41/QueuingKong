@@ -18,4 +18,5 @@ def run_server(app_import_path: str, settings: BaseServiceSettings) -> None:
         port=settings.port,
         reload=settings.reload,
         log_config=build_logging_config(settings.service_name, settings.log_level),
+        timeout_graceful_shutdown=settings.graceful_shutdown_seconds,
     )

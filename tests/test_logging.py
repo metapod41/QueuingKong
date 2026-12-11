@@ -50,3 +50,40 @@ def test_http_client_request_urls_are_not_logged() -> None:
 
     assert "SECRET" not in stream.getvalue()
     assert "httpx warning still visible" in stream.getvalue()
+
+
+def test_a_slow_log_destination_does_not_block_the_caller() -> None:
+    """Logging must never stall the event loop, even if stdout is slow or blocked."""
+    import time
+
+    from core import logging as qk_logging
+
+    class SlowStream(io.StringIO):
+        def write(self, text: str) -> int:
+            time.sleep(0.2)  # a stuck pipe or log collector
+            return super().write(text)
+
+    configure_logging("gateway", "INFO")
+    slow = SlowStream()
+    qk_logging._listener.handlers[0].setStream(slow)
+
+    started = time.perf_counter()
+    for i in range(5):
+        logging.getLogger("x").warning("line %d", i)
+    assert time.perf_counter() - started < 0.05  # 5 writes x 0.2 s would be 1 s if synchronous
+
+    qk_logging._stop_listener()  # drains the queue
+    assert slow.getvalue().count("line ") == 5
+    configure_logging("gateway", "INFO")
+
+
+def test_a_full_log_queue_drops_instead_of_blocking() -> None:
+    import queue as queue_module
+
+    from core.logging import DroppingQueueHandler
+
+    handler = DroppingQueueHandler(queue_module.Queue(maxsize=2))
+    before = DroppingQueueHandler.dropped
+    for i in range(5):
+        handler.handle(logging.LogRecord("x", logging.INFO, __file__, 1, f"m{i}", None, None))
+    assert DroppingQueueHandler.dropped - before == 3

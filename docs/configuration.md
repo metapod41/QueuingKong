@@ -33,6 +33,7 @@ Prefix each name below, e.g. `GATEWAY_PORT`.
 | `LOG_LEVEL` | `DEBUG` \| `INFO` \| `WARNING` \| `ERROR` \| `CRITICAL` (case-insensitive) | `INFO` | Minimum level for application and Uvicorn logs. |
 | `RELOAD` | bool | `false` | Auto-restart on code changes. Development only. |
 | `SERVICE_NAME` | string | per application | Name shown in logs and health responses. |
+| `GRACEFUL_SHUTDOWN_SECONDS` | float, 0–600 | `30` | On SIGTERM/Ctrl+C, stop accepting connections and give in-flight requests this long to finish before they are cancelled. |
 
 ## Gateway settings
 
@@ -42,7 +43,7 @@ Prefix each name below, e.g. `GATEWAY_PORT`.
 | `GATEWAY_UPSTREAM_TIMEOUT_SECONDS` | float, 0-300 | `10` | Default read/write timeout for upstream calls. Per network operation, not a total deadline. |
 | `GATEWAY_UPSTREAM_CONNECT_TIMEOUT_SECONDS` | float, 0-60 | `3` | TCP connect timeout, and how long to wait for a free pooled connection. Capped at the route's timeout. |
 | `GATEWAY_UPSTREAM_MAX_CONNECTIONS` | int | `100` | Maximum concurrent upstream connections across all services. When it's exhausted, requests wait up to the connect timeout and then get 503. |
-| `GATEWAY_UPSTREAM_MAX_KEEPALIVE_CONNECTIONS` | int | `20` | Idle connections kept open for reuse. Must be <= `MAX_CONNECTIONS`. |
+| `GATEWAY_UPSTREAM_MAX_KEEPALIVE_CONNECTIONS` | int | `100` | Idle connections kept open for reuse (split across client shards). Must be <= `MAX_CONNECTIONS`; set it lower than `MAX_CONNECTIONS` and connections beyond it are closed after each request and reopened under load. Idle ones close after `UPSTREAM_KEEPALIVE_EXPIRY_SECONDS`. |
 
 Default routes:
 
@@ -184,6 +185,23 @@ An invalid rate (`lots/minute`, `10/ms`, `0/m`) stops the gateway at startup.
 | `GATEWAY_ABUSE_WINDOW_SECONDS` | `300` | Window in which strikes accumulate |
 | `GATEWAY_ABUSE_BLOCK_SECONDS` | `900` | Block duration |
 | `GATEWAY_ABUSE_KEY_PREFIX` | `qk:abuse` | Redis key namespace |
+
+## Concurrency settings
+
+All limits are per gateway process. With N instances, the cluster admits N times as much.
+
+| Variable | Default | Description |
+|---|---|---|
+| `GATEWAY_MAX_IN_FLIGHT_REQUESTS` | `1000` | Proxied requests processed at once (held until the response has finished streaming). Gateway endpoints such as `/health` and `/admin` are not counted. |
+| `GATEWAY_ADMISSION_QUEUE_SIZE` | `500` | Requests that may wait FIFO for a slot. Beyond this: `503` immediately. `0` = no queue (shed at once). |
+| `GATEWAY_ADMISSION_QUEUE_TIMEOUT_MS` | `1000` | Longest a request waits in the queue before `503`. |
+| `GATEWAY_REQUEST_TIMEOUT_SECONDS` | `30` | Deadline for a whole proxied request (all attempts, backoff and fallback) on routes without `total_timeout_seconds`. Never shorter than the route's own `timeout_seconds`. Expiry gives `504`. |
+| `GATEWAY_REQUEST_COALESCING_ENABLED` | `true` | Concurrent cache misses for the same cacheable entry wait for one upstream fetch instead of all hitting the upstream. |
+| `GATEWAY_COALESCING_WAIT_SECONDS` | `5` | Longest a follower waits for the leader before fetching itself. |
+| `GATEWAY_UPSTREAM_CLIENT_SHARDS` | `8` (1–64) | Independent httpx clients used round-robin. Connection limits are divided between them (rounded up). |
+| `GATEWAY_UPSTREAM_KEEPALIVE_EXPIRY_SECONDS` | `5` | Idle upstream connections are closed after this long. Keep it below the upstream's own idle timeout. |
+| `GATEWAY_LOOP_MONITOR_ENABLED` | `true` | Measure event-loop lag (exposed at `/admin/runtime`). |
+| `GATEWAY_LOOP_LAG_WARNING_MS` | `100` | Lag above this is counted as a blocked-loop event and logged (at most every 10 s). |
 
 ## Fault-tolerance settings
 

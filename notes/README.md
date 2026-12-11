@@ -11,6 +11,7 @@ One PDF per brick, covering the concepts it introduced, its architecture decisio
 | 5. Traffic management and load balancing | [brick-05-traffic-management.pdf](brick-05-traffic-management.pdf) |
 | 6. Circuit breakers and fault tolerance | [brick-06-fault-tolerance.pdf](brick-06-fault-tolerance.pdf) |
 | 7. PostgreSQL and database engineering | [brick-07-postgresql.pdf](brick-07-postgresql.pdf) |
+| 8. Asynchronous programming and concurrency | [brick-08-concurrency.pdf](brick-08-concurrency.pdf) |
 
 ## Editing
 

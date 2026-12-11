@@ -16,6 +16,8 @@ from starlette.routing import BaseRoute, Match, NoMatchFound
 from starlette.types import Receive, Scope, Send
 
 from gateway.abuse.detector import ClientBlocked
+from gateway.concurrency.cancellation import CLIENT_CLOSED_REQUEST, ClientDisconnected
+from gateway.concurrency.limiter import Overloaded
 from gateway.rate_limiting.service import RateLimiterUnavailable, RateLimitExceeded
 from gateway.routing.registry import RouteMatch, ServiceRegistry
 from gateway.storage import DATABASE_UNAVAILABLE
@@ -31,7 +33,7 @@ def status_for(exc: Exception) -> int:
     """
     if isinstance(exc, (RateLimitExceeded, ClientBlocked)):
         return 429
-    if isinstance(exc, (RateLimiterUnavailable, *DATABASE_UNAVAILABLE)):
+    if isinstance(exc, (RateLimiterUnavailable, Overloaded, *DATABASE_UNAVAILABLE)):
         return 503
     code = getattr(exc, "status_code", 500)  # HTTPException, AuthError subclasses
     return code if isinstance(code, int) and 100 <= code <= 599 else 500
@@ -90,9 +92,14 @@ class ProxyRoute(BaseRoute):
         started = time.perf_counter()
         status_code = 500
         try:
-            response = await state.pipeline.handle(request, route_match, proxy)
-            status_code = response.status_code
-            await response(scope, receive, send)
+            # Admission control: the slot is held until the response has been
+            # fully streamed, because that's how long its resources are in use.
+            async with state.admission.slot():
+                response = await state.pipeline.handle(request, route_match, proxy)
+                status_code = response.status_code
+                await response(scope, receive, send)
+        except ClientDisconnected:
+            status_code = CLIENT_CLOSED_REQUEST  # nobody is listening: send nothing
         except Exception as exc:
             status_code = status_for(exc)
             raise
