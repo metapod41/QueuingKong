@@ -84,7 +84,8 @@ def test_wrong_password_and_unknown_user_look_identical(gw: TestClient) -> None:
     unknown_user = gw.post("/auth/token", json={"username": "mallory", "password": "incorrect-pass-1"})
 
     assert wrong_password.status_code == unknown_user.status_code == 401
-    assert wrong_password.json() == unknown_user.json()
+    without_ids = [{**r.json()["error"], "request_id": None} for r in (wrong_password, unknown_user)]
+    assert without_ids[0] == without_ids[1]  # only the per-request ID differs
     assert wrong_password.json()["error"]["message"] == "Incorrect username or password"
 
 

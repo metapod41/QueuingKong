@@ -45,6 +45,7 @@ from starlette.responses import Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from core.errors import error_response
+from core.request_context import current_correlation_id
 from gateway.auth.models import Principal
 from gateway.config import GatewaySettings
 from gateway.routing.registry import RouteMatch
@@ -74,6 +75,9 @@ IDENTITY_HEADERS = frozenset({"x-user-id", "x-user-name", "x-user-roles", "x-aut
 _REQUEST_HEADERS_SET_BY_PROXY = (
     frozenset({"host", "content-length", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-prefix"})
     | frozenset({"authorization", "x-api-key"})
+    # Replaced by the gateway's own (validated) correlation ID; each service
+    # generates its own request ID.
+    | frozenset({"x-request-id", "x-correlation-id"})
     | IDENTITY_HEADERS
 )
 
@@ -130,6 +134,8 @@ def build_upstream_headers(
         headers.append(("x-forwarded-host", host))
     headers.append(("x-forwarded-proto", request.url.scheme))
     headers.append(("x-forwarded-prefix", match.route.prefix))
+    if correlation_id := current_correlation_id():
+        headers.append(("x-correlation-id", correlation_id))
 
     if principal is not None:
         headers += [

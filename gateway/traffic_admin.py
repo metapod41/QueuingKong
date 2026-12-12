@@ -23,6 +23,7 @@ async def invalidate_cache(route_name: str, request: Request) -> Response:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Service '{route_name}' is not registered")
     if await request.app.state.cache.invalidate(route_name) is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Cache store unavailable")
+    await request.app.state.audit.record(request, "cache.invalidate", target_type="service", target_id=route_name)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -35,6 +36,7 @@ async def list_blocks(request: Request) -> list[BlockedSubject]:
 async def unblock(subject: str, request: Request) -> Response:
     if not await request.app.state.abuse.unblock(subject):
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"'{subject}' is not blocked")
+    await request.app.state.audit.record(request, "block.remove", target_type="subject", target_id=subject[:128])
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -61,6 +63,7 @@ async def reset_circuit(name: str, request: Request) -> CircuitStatus:
     if breaker is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"No circuit named '{name}'")
     breaker.reset()
+    await request.app.state.audit.record(request, "circuit.reset", target_type="circuit", target_id=name)
     return CircuitStatus(**breaker.snapshot())
 
 

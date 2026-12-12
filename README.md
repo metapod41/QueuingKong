@@ -9,7 +9,7 @@ QueuingKong combines two systems:
 
 The core gateway and queue logic (routing, rate limiting, load balancing, circuit breaking, queueing, scheduling, worker coordination) is implemented in this repository rather than delegated to existing frameworks. FastAPI, Redis, PostgreSQL, Docker and Prometheus are used as supporting infrastructure.
 
-> **Status:** Brick 8 of 20 (async concurrency). The gateway authenticates callers, enforces RBAC and Redis-backed rate limits, load-balances across healthy instances, caches responses, blocks abusive clients, tolerates failures and persists its state in PostgreSQL. It now also bounds its own concurrency (admission control with a bounded queue and load shedding), enforces per-request deadlines, cancels upstream work when clients disconnect, coalesces identical cache misses, monitors event-loop lag and keeps logging off the event loop. Benchmarks: [docs/benchmarks](docs/benchmarks/brick-08-concurrency.md). See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
+> **Status:** Brick 10 of 20 (message queues). The gateway authenticates callers, enforces RBAC and rate limits, load-balances, caches, tolerates failures, persists its state in PostgreSQL, controls its own concurrency, and records structured logs, usage analytics and an audit trail. The job queue phase has begun: clients submit messages through the gateway, which stores them in Redis Streams, and separate consumer processes receive, acknowledge or quarantine them, with at-least-once delivery. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
 
 ## Architecture (current)
 
@@ -62,6 +62,7 @@ Or start any application on its own:
 
 ```bash
 python -m gateway.main                       # http://127.0.0.1:8000
+python -m job_queue consume default --name worker-1   # a queue consumer (Brick 10)
 python -m services.user_service.main         # http://127.0.0.1:8001
 python -m services.product_service.main      # http://127.0.0.1:8002
 python -m services.notification_service.main # http://127.0.0.1:8003
@@ -111,7 +112,9 @@ python scripts/benchmark.py --duration 6
 QueuingKong/
 ├── core/                    # Shared plumbing used by every application
 │   ├── config.py            #   Base settings (pydantic-settings, env-driven)
-│   ├── logging.py           #   Centralised logging configuration
+│   ├── logging.py           #   Logging: JSON or text, background writer
+│   ├── request_context.py   #   Request/correlation IDs, access log middleware
+│   ├── redaction.py         #   Masks credentials in logs and audit details
 │   ├── errors.py            #   Uniform JSON error responses
 │   ├── health.py            #   /health and /health/ready endpoints
 │   ├── app_factory.py       #   create_app(): builds a configured FastAPI app
@@ -124,9 +127,12 @@ QueuingKong/
 │   ├── abuse/               #   Strike-based temporary blocking
 │   ├── resilience/          #   Circuit breakers, retry policy, Redis guard
 │   ├── usage/               #   Batched API usage recording
+│   ├── analytics/           #   Usage aggregations and the analytics API
+│   ├── audit/               #   Audit log and its API
 │   ├── concurrency/         #   Admission limiter, cancellation, request coalescing, loop-lag monitor
 │   └── routing/             #   Registry, proxy route, request pipeline, reverse proxy, admin API
 ├── database/                # ORM models, engine/sessions, Alembic migrations
+├── job_queue/               # Message envelope, Redis Streams broker, consumer, inspection, CLI
 ├── services/
 │   ├── user_service/        # Users (port 8001)
 │   ├── product_service/     # Product catalogue (port 8002)
@@ -156,6 +162,6 @@ QueuingKong/
 | Phase | Bricks |
 |---|---|
 | 1. Backend foundation & gateway | ✅ 1 Foundation · ✅ 2 Reverse proxy · ✅ 3 Auth · ✅ 4 Rate limiting · ✅ 5 Load balancing |
-| 2. Reliability | ✅ 6 Circuit breaker · ✅ 7 PostgreSQL · ✅ 8 Concurrency · 9 Analytics & logging |
-| 3. Job queue & workers | 10 Message queue · 11 Queue engine · 12 Workers · 13 Retries & DLQ · 14 Scheduling · 15 Reliability |
+| 2. Reliability | ✅ 6 Circuit breaker · ✅ 7 PostgreSQL · ✅ 8 Concurrency · ✅ 9 Analytics & logging |
+| 3. Job queue & workers | ✅ 10 Message queue · 11 Queue engine · 12 Workers · 13 Retries & DLQ · 14 Scheduling · 15 Reliability |
 | 4. Production | 16 Docker · 17 Monitoring · 18 Testing & performance · 19 Security · 20 Deployment |

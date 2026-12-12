@@ -17,6 +17,7 @@ def run_server(app_import_path: str, settings: BaseServiceSettings) -> None:
         host=settings.host,
         port=settings.port,
         reload=settings.reload,
-        log_config=build_logging_config(settings.service_name, settings.log_level),
+        log_config=build_logging_config(settings.service_name, settings.log_level, settings.effective_log_format),
+        access_log=False,  # replaced by RequestContextMiddleware's structured access log
         timeout_graceful_shutdown=settings.graceful_shutdown_seconds,
     )

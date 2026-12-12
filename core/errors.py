@@ -2,7 +2,11 @@
 
 Every error returned by any QueuingKong application has the same shape::
 
-    {"error": {"status_code": 404, "message": "...", "details": null}}
+    {"error": {"status_code": 404, "message": "...", "details": null, "request_id": "..."}}
+
+``request_id`` (present while a request is being handled) matches the
+``X-Request-ID`` header and the logs: quoting it is how a client reports a
+problem that support can then find.
 
 Clients and, later, the gateway itself can then handle errors from any service
 the same way. Unexpected exceptions are logged with their traceback but the
@@ -19,6 +23,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from core.request_context import CORRELATION_ID_HEADER, REQUEST_ID_HEADER, bind_request_context, current_request_id
+
 logger = logging.getLogger(__name__)
 
 
@@ -28,8 +34,10 @@ def error_response(
     details: Any = None,
     headers: dict[str, str] | None = None,
 ) -> JSONResponse:
-    body = {"error": {"status_code": status_code, "message": message, "details": details}}
-    return JSONResponse(status_code=status_code, content=jsonable_encoder(body), headers=headers)
+    error: dict[str, Any] = {"status_code": status_code, "message": message, "details": details}
+    if request_id := current_request_id():
+        error["request_id"] = request_id
+    return JSONResponse(status_code=status_code, content=jsonable_encoder({"error": error}), headers=headers)
 
 
 async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -50,8 +58,19 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
-    return error_response(status.HTTP_500_INTERNAL_SERVER_ERROR, "Internal server error")
+    # This handler runs outside RequestContextMiddleware (Starlette calls it from
+    # the outermost ServerErrorMiddleware): re-bind the request's IDs so the
+    # traceback log line and the response carry them.
+    request_id = getattr(request.state, "request_id", None)
+    correlation_id = getattr(request.state, "correlation_id", None)
+    with bind_request_context(request_id, correlation_id):
+        logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+        headers = {}
+        if request_id:
+            headers[REQUEST_ID_HEADER] = request_id
+        if correlation_id:
+            headers[CORRELATION_ID_HEADER] = correlation_id
+        return error_response(status.HTTP_500_INTERNAL_SERVER_ERROR, "Internal server error", headers=headers)
 
 
 def register_exception_handlers(app: FastAPI) -> None:

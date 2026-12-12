@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from core.errors import error_response
 from database.engine import create_database_engine, create_session_factory, describe_database_url
+from gateway.analytics.store import AnalyticsStore, InMemoryAnalytics, SqlAnalytics
+from gateway.audit.log import AuditStore, InMemoryAuditStore, SqlAuditStore
 from gateway.auth.repository import (
     ApiKeyRepository,
     InMemoryApiKeyRepository,
@@ -37,6 +39,8 @@ class Storage:
     api_keys: ApiKeyRepository
     routes: RouteStore
     usage: UsageStore
+    analytics: AnalyticsStore
+    audit: AuditStore
     engine: AsyncEngine | None = None
     owns_engine: bool = False
 
@@ -58,13 +62,20 @@ def build_storage(settings: GatewaySettings, engine: AsyncEngine | None = None) 
         owns_engine = True
     if engine is None:
         logger.warning("GATEWAY_DATABASE_URL is not set; using in-memory storage (lost on restart, not shared)")
-        return Storage(InMemoryUserRepository(), InMemoryApiKeyRepository(), InMemoryRouteStore(), InMemoryUsageStore())
+        users = InMemoryUserRepository()
+        usage = InMemoryUsageStore()
+        return Storage(
+            users, InMemoryApiKeyRepository(), InMemoryRouteStore(), usage,
+            InMemoryAnalytics(usage, users), InMemoryAuditStore(),
+        )
     sessions = create_session_factory(engine)
     return Storage(
         SqlUserRepository(sessions),
         SqlApiKeyRepository(sessions),
         SqlRouteStore(sessions),
         SqlUsageStore(sessions),
+        SqlAnalytics(sessions),
+        SqlAuditStore(sessions),
         engine=engine,
         owns_engine=owns_engine,
     )

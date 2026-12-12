@@ -1,0 +1,139 @@
+"""A basic queue consumer: read, decode, handle, acknowledge.
+
+Processing is sequential, one message at a time, so a single consumer
+handles its queue in strict FIFO order. Several consumers in the same group
+share the queue (each message goes to one of them), at the cost of global
+ordering. Concurrent execution and worker fleets are Brick 12.
+
+Outcomes per message:
+
+* **Handled**: acknowledged (and deleted). Only now is the message done.
+* **Handler raised**: *not* acknowledged. It stays in this consumer's pending
+  list with its delivery count, and is delivered again when this consumer
+  restarts. Retries with backoff and the dead-letter queue are Brick 13;
+  reclaiming messages from consumers that never return is Brick 15.
+* **Malformed**: moved to the quarantine stream at once. Retrying a message
+  that can never be decoded would only fail forever (a poison message).
+* **Cancelled** (shutdown mid-task): not acknowledged; delivered again later.
+
+That is at-least-once delivery: a crash after the handler finished but
+before the acknowledgement means the message runs again. Handlers must
+therefore be idempotent (Brick 15 adds idempotency keys).
+"""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from redis.exceptions import RedisError
+
+from core.request_context import bind_request_context, new_request_id
+from job_queue.broker import Entry, StreamBroker
+from job_queue.messages import MalformedMessage, Message, decode
+
+logger = logging.getLogger(__name__)
+
+Handler = Callable[[Message], Awaitable[None]]
+
+
+@dataclass
+class ConsumerStats:
+    processed: int = 0
+    failed: int = 0
+    malformed: int = 0
+    recovered: int = 0  # pending messages re-read at startup
+
+
+class QueueConsumer:
+    def __init__(
+        self,
+        broker: StreamBroker,
+        queue: str,
+        name: str,
+        handler: Handler,
+        *,
+        count: int | None = None,
+        block_ms: int | None = None,
+        error_backoff: float = 1.0,
+    ) -> None:
+        self.broker = broker
+        self.queue = queue
+        self.name = name
+        self.handler = handler
+        self.count = count or broker.settings.read_count
+        self.block_ms = block_ms if block_ms is not None else broker.settings.read_block_ms
+        self.error_backoff = error_backoff
+        self.stats = ConsumerStats()
+
+    async def start(self) -> None:
+        await self.broker.ensure_group(self.queue)
+
+    async def recover_pending(self) -> int:
+        """Process messages this consumer name received before but never acknowledged."""
+        handled = 0
+        after = "0"
+        while True:
+            entries = await self.broker.read_own_pending(self.queue, self.name, count=self.count, after=after)
+            if not entries:
+                return handled
+            for entry in entries:
+                await self._process(entry)
+                handled += 1
+            after = entries[-1].stream_id  # failed ones stay pending; don't loop on them
+            self.stats.recovered += len(entries)
+
+    async def poll_once(self, block_ms: int | None = None) -> int:
+        """Read up to ``count`` new messages (waiting up to ``block_ms``) and process them."""
+        entries = await self.broker.read_new(
+            self.queue, self.name, count=self.count, block_ms=self.block_ms if block_ms is None else block_ms
+        )
+        for entry in entries:
+            await self._process(entry)
+        return len(entries)
+
+    async def run(self, stop: asyncio.Event | None = None) -> None:
+        """Consume until ``stop`` is set (or the task is cancelled)."""
+        stop = stop or asyncio.Event()
+        await self.start()
+        recovered = await self.recover_pending()
+        if recovered:
+            logger.info("Recovered %d pending message(s) on '%s'", recovered, self.queue)
+        logger.info("Consumer '%s' reading queue '%s'", self.name, self.queue)
+        while not stop.is_set():
+            try:
+                await self.poll_once()
+            except (RedisError, OSError) as exc:
+                # A Redis blip must not kill the consumer; back off and retry.
+                logger.warning("Queue read failed (%s); retrying in %.1fs", type(exc).__name__, self.error_backoff)
+                await asyncio.sleep(self.error_backoff)
+
+    async def _process(self, entry: Entry) -> None:
+        if entry.fields is None:
+            # Deleted while pending (e.g. by an operator): nothing to run; clear it.
+            await self.broker.ack(self.queue, entry.stream_id)
+            return
+        try:
+            message = decode(entry.fields, self.broker.settings.max_message_bytes)
+        except MalformedMessage as exc:
+            await self.broker.quarantine(
+                self.queue, entry, reason=exc.reason, detail=exc.detail, consumer=self.name
+            )
+            self.stats.malformed += 1
+            logger.warning("Quarantined malformed message %s on '%s': %s", entry.stream_id, self.queue, exc.reason)
+            return
+
+        # Each message is handled like a request: its own request id, and the
+        # correlation id of the request that created it, on every log line.
+        with bind_request_context(new_request_id(), message.correlation_id or message.id):
+            try:
+                await self.handler(message)
+            except Exception:
+                self.stats.failed += 1
+                logger.exception(
+                    "Task '%s' failed for message %s; left pending for redelivery", message.task, message.id
+                )
+                return
+            await self.broker.ack(self.queue, entry.stream_id)
+            self.stats.processed += 1
+            logger.info("Processed '%s' (message %s, stream id %s)", message.task, message.id, entry.stream_id)

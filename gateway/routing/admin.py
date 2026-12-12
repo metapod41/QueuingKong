@@ -65,6 +65,10 @@ async def register_service(route: ServiceRoute, request: Request) -> ServiceRout
     except RouteConflictError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     await request.app.state.registry_sync.reload()
+    await request.app.state.audit.record(
+        request, "service.create", target_type="service", target_id=route.name,
+        details={"definition": route.model_dump(mode="json")},
+    )
     return route
 
 
@@ -87,6 +91,10 @@ async def replace_service(name: str, route: ServiceRoute, request: Request) -> S
     await request.app.state.registry_sync.reload()
     # Responses cached from the old definition (other upstream, other policy) are now suspect.
     await request.app.state.cache.invalidate(name)
+    await request.app.state.audit.record(
+        request, "service.replace", target_type="service", target_id=name,
+        details={"definition": route.model_dump(mode="json")},
+    )
     return route
 
 
@@ -98,4 +106,5 @@ async def deregister_service(name: str, request: Request) -> Response:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     await request.app.state.registry_sync.reload()
     await request.app.state.cache.invalidate(name)
+    await request.app.state.audit.record(request, "service.delete", target_type="service", target_id=name)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

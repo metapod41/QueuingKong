@@ -19,6 +19,7 @@ ENV_FILE = PROJECT_ROOT / ".env"
 
 Environment = Literal["development", "testing", "staging", "production"]
 LogLevel = Literal["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"]
+LogFormat = Literal["auto", "json", "text"]
 
 # The constraint is part of the type, not of a Field() default, because a
 # subclass that redeclares ``port: int = 8001`` replaces the parent's field
@@ -53,12 +54,29 @@ class BaseServiceSettings(BaseSettings):
     # On SIGTERM, stop accepting connections but let in-flight requests finish
     # for up to this long before shutting down (zero-downtime deploys).
     graceful_shutdown_seconds: float = Field(default=30.0, ge=0, le=600)
+    # "json": one JSON object per line, for log collectors. "text": readable
+    # columns for a terminal. "auto": text in development and testing, JSON in
+    # staging and production.
+    log_format: LogFormat = "auto"
+    # One structured line per HTTP request (method, path, status, duration...).
+    access_log_enabled: bool = True
 
     @field_validator("log_level", mode="before")
     @classmethod
     def _normalise_log_level(cls, value: object) -> object:
         return value.upper() if isinstance(value, str) else value
 
+    @field_validator("log_format", mode="before")
+    @classmethod
+    def _normalise_log_format(cls, value: object) -> object:
+        return value.lower() if isinstance(value, str) else value
+
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
+
+    @property
+    def effective_log_format(self) -> Literal["json", "text"]:
+        if self.log_format != "auto":
+            return self.log_format
+        return "text" if self.environment in ("development", "testing") else "json"

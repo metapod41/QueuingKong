@@ -144,6 +144,7 @@ class ProxyPipeline:
         try:
             # 7: throttle
             if route.max_concurrent_requests is not None and self.pool.in_flight(route) >= route.max_concurrent_requests:
+                request.state.error_code = "service_at_capacity"
                 raise HTTPException(
                     status.HTTP_503_SERVICE_UNAVAILABLE,
                     f"Service '{route.name}' is at capacity",
@@ -223,6 +224,7 @@ class ProxyPipeline:
         deadline = self._clock() + time_budget
         tried: set[str] = set()
         last_error: Response | None = None
+        last_cause: str | None = None  # error code of the last failed attempt
 
         for number in range(1, policy.attempts + 1):
             remaining = deadline - self._clock()
@@ -232,14 +234,14 @@ class ProxyPipeline:
             try:
                 permit = breaker.acquire() if breaker is not None else None
             except CircuitOpenError as exc:
-                return self._fallback(route, request, stale, "circuit_open", exc.retry_after, last_error)
+                return self._fallback(route, request, stale, "circuit_open", exc.retry_after, last_error, last_cause)
             try:
                 lease = self.pool.acquire(route, exclude=tried)
             except NoHealthyInstanceError:
                 if permit is not None:
                     permit.ignore()
                 logger.warning("No healthy instances for '%s'", route.name)
-                return self._fallback(route, request, stale, "no_healthy_instances", 5, last_error)
+                return self._fallback(route, request, stale, "no_healthy_instances", 5, last_error, last_cause)
             tried.add(lease.instance.url)
 
             attempt: dict = {}
@@ -264,6 +266,7 @@ class ProxyPipeline:
                 last_error = error_response(
                     status.HTTP_504_GATEWAY_TIMEOUT, f"Service '{route.name}' did not respond in time"
                 )
+                last_cause = "deadline_exceeded"
                 break  # the deadline is spent: no retry can start
             except BaseException:
                 lease.release()  # e.g. the client vanished while the body was being read
@@ -287,7 +290,7 @@ class ProxyPipeline:
                     continue
                 if stale is not None:  # stale-if-error also covers 5xx (RFC 5861)
                     await response.discard()
-                    return self._fallback(route, request, stale, "upstream_error", 5, None)
+                    return self._fallback(route, request, stale, "upstream_error", 5, None, "upstream_error")
                 return response  # the service's own error, passed through
 
             # A transport failure: the proxy already built an error response.
@@ -295,17 +298,19 @@ class ProxyPipeline:
             if outcome is Outcome.POOL_EXHAUSTED:  # the gateway's limit, not the service's fault
                 if permit is not None:
                     permit.ignore()
+                request.state.error_code = "upstream_pool_exhausted"
                 return response
             if permit is not None:
                 permit.failure()
             last_error = response
+            last_cause = f"upstream_{outcome.value}" if outcome is not None else "upstream_failed"
             if has_more and is_retryable(request.method, outcome, None, policy) \
                     and await self._may_retry(number, policy, budget, deadline):
                 logger.info("Retrying %s %s after %s (attempt %d)", request.method, route.name, outcome, number)
                 continue
             break
 
-        return self._fallback(route, request, stale, "upstream_failed", 5, last_error)
+        return self._fallback(route, request, stale, "upstream_failed", 5, last_error, last_cause)
 
     async def _may_retry(self, number: int, policy, budget, deadline: float) -> bool:
         """Check the budget and the deadline, then back off. True if a retry should follow."""
@@ -329,8 +334,17 @@ class ProxyPipeline:
         reason: str,
         retry_after: float,
         last_error: Response | None,
+        cause: str | None = None,
     ) -> Response:
-        """Best answer when the service can't give one: stale cache, static, or an error."""
+        """Best answer when the service can't give one: stale cache, static, or an error.
+
+        Records why on ``request.state.error_code`` (usage history, access log),
+        also when a fallback hides the failure from the client.
+        """
+        if reason in ("circuit_open", "no_healthy_instances"):
+            request.state.error_code = reason
+        else:
+            request.state.error_code = cause or reason
         if stale is not None:
             response = stale.to_response(cache_status="STALE")
             _add_headers(response, {"X-Fallback": "stale-cache"})

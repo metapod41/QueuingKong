@@ -12,8 +12,10 @@ dependency on the database being up) to every proxied call. Instead:
 * At shutdown the remaining records are flushed.
 
 What is stored is deliberately minimal: method, path (no query string, which
-may contain secrets), status, duration, the caller's user and key ids, and
-the client IP bucket. No headers, no bodies.
+may contain secrets), its endpoint template, status, a machine-readable error
+code for failures, duration, the caller's user and key ids, the client IP
+bucket, and the request and correlation IDs that link the row to the logs.
+No headers, no bodies.
 """
 
 import asyncio
@@ -44,6 +46,10 @@ class UsageRecord:
     user_id: UUID | None = None
     api_key_id: str | None = None
     client_ip: str | None = None
+    endpoint: str | None = None  # path template, e.g. /api/users/{id}
+    error_code: str | None = None  # e.g. rate_limited, upstream_timeout (None for success)
+    request_id: str | None = None
+    correlation_id: str | None = None
 
 
 class UsageStore(Protocol):
@@ -51,11 +57,20 @@ class UsageStore(Protocol):
 
 
 class InMemoryUsageStore:
-    def __init__(self) -> None:
-        self.records: list[UsageRecord] = []
+    """Development and tests only. Bounded: the oldest rows are discarded."""
+
+    def __init__(self, limit: int = 100_000) -> None:
+        self.rows: deque[tuple[int, UsageRecord]] = deque(maxlen=limit)  # (id, record), ids increasing
+        self._next_id = 1
+
+    @property
+    def records(self) -> list[UsageRecord]:
+        return [record for _, record in self.rows]
 
     async def insert_many(self, records: list[UsageRecord]) -> None:
-        self.records.extend(records)
+        for record in records:
+            self.rows.append((self._next_id, record))
+            self._next_id += 1
 
 
 class SqlUsageStore:

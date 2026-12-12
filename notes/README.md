@@ -12,6 +12,8 @@ One PDF per brick, covering the concepts it introduced, its architecture decisio
 | 6. Circuit breakers and fault tolerance | [brick-06-fault-tolerance.pdf](brick-06-fault-tolerance.pdf) |
 | 7. PostgreSQL and database engineering | [brick-07-postgresql.pdf](brick-07-postgresql.pdf) |
 | 8. Asynchronous programming and concurrency | [brick-08-concurrency.pdf](brick-08-concurrency.pdf) |
+| 9. API analytics and logging | [brick-09-analytics-logging.pdf](brick-09-analytics-logging.pdf) |
+| 10. Message queues and producer-consumer architecture | [brick-10-message-queues.pdf](brick-10-message-queues.pdf) |
 
 ## Editing
 

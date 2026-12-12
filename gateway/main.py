@@ -27,6 +27,16 @@ from gateway.auth.routes import router as auth_router
 from gateway.auth.service import AuthService
 from gateway.auth.tokens import TokenService
 from gateway.abuse.detector import AbuseDetector
+from gateway.analytics.routes import admin_router as analytics_router
+from gateway.analytics.routes import self_router as my_usage_router
+from gateway.audit.log import AuditLog
+from gateway.audit.routes import router as audit_router
+from gateway.queues import admin_router as admin_queues_router
+from gateway.queues import router as queues_router
+from job_queue.broker import StreamBroker, create_queue_redis
+from job_queue.config import QueueSettings
+from job_queue.inspection import QueueInspector
+from job_queue.producer import QueueProducer
 from gateway.abuse.hooks import register_abuse_hooks
 from gateway.caching.cache import ResponseCache
 from gateway.concurrency.limiter import ConcurrencyLimiter, register_concurrency_handlers
@@ -39,6 +49,7 @@ from gateway.resilience.circuit_breaker import BreakerSettings, CircuitBreaker
 from gateway.resilience.redis_guard import UNGUARDED, RedisGuard
 from gateway.resilience.registry import ResilienceRegistry
 from gateway.rate_limiting.algorithms import create_limiter
+from gateway.rate_limiting.identity import client_ip, ip_bucket
 from gateway.rate_limiting.service import RateLimitService, register_rate_limit_handlers
 from gateway.routes import router
 from gateway.routing.admin import router as admin_router
@@ -135,13 +146,16 @@ def build_app(
     redis_client: Redis | None = None,
     clock: Callable[[], float] | None = None,
     database_engine: AsyncEngine | None = None,
+    queue_settings: QueueSettings | None = None,
+    queue_redis_client: Redis | None = None,
 ) -> FastAPI:
     """Build the gateway.
 
     Test hooks: ``upstream_transport`` routes upstream traffic to in-process
     apps or mocks; ``password_hasher`` allows cheap Argon2 parameters;
     ``redis_client`` and ``clock`` allow a fake Redis and controllable time;
-    ``database_engine`` injects a database (otherwise GATEWAY_DATABASE_URL decides).
+    ``database_engine`` injects a database (otherwise GATEWAY_DATABASE_URL decides);
+    ``queue_settings`` and ``queue_redis_client`` do the same for the job queue.
     """
     settings = settings or get_settings()
     # Build the shared TLS context now, before any event loop runs: it parses the
@@ -168,6 +182,12 @@ def build_app(
         connect_timeout=settings.redis_connect_timeout_seconds,
         max_connections=settings.redis_max_connections,
     )
+    # The job queue gets its own client (and possibly its own Redis server):
+    # queue data must never be evicted, unlike rate-limit counters and cache.
+    queue_settings = queue_settings or QueueSettings()
+    owns_queue_redis = queue_redis_client is None
+    queue_redis = queue_redis_client or create_queue_redis(queue_settings)
+    queue_broker = StreamBroker(queue_redis, queue_settings)
     monotonic = clock or time.monotonic
     resilience = ResilienceRegistry(
         breakers_enabled=settings.circuit_breakers_enabled,
@@ -291,6 +311,8 @@ def build_app(
                     await loop_monitor.stop()
                 if owns_redis:
                     await redis.aclose()
+                if owns_queue_redis:
+                    await queue_redis.aclose()
                 if storage.owns_engine:
                     await storage.engine.dispose()
 
@@ -307,7 +329,10 @@ def build_app(
         settings,
         title="QueuingKong API Gateway",
         description="Central entry point for QueuingKong backend services.",
-        routers=[router, auth_router, admin_users_router, admin_router, traffic_admin_router],
+        routers=[
+            router, auth_router, my_usage_router, admin_users_router, admin_router, traffic_admin_router,
+            analytics_router, audit_router, queues_router, admin_queues_router,
+        ],
         readiness_checks=readiness or None,
         resources=resources,
     )
@@ -329,6 +354,14 @@ def build_app(
     app.state.route_store = storage.routes
     app.state.registry_sync = registry_sync
     app.state.usage = usage
+    app.state.analytics = storage.analytics
+    app.state.queue_producer = QueueProducer(queue_broker)
+    app.state.queue_inspector = QueueInspector(queue_broker)
+    app.state.audit = AuditLog(
+        storage.audit,
+        enabled=settings.audit_log_enabled,
+        client_ip=lambda request: ip_bucket(client_ip(request, settings.trusted_proxy_hops)),
+    )
     app.state.admission = admission
     app.state.loop_monitor = loop_monitor
     app.state.proxy = None

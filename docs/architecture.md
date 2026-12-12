@@ -723,12 +723,139 @@ All of it lives on one event loop, so plain Python operations between two `await
 
 `python scripts/benchmark.py` starts a test upstream and a gateway as separate processes and drives them with a raw-socket keep-alive load generator. Results and the exact method are written to [benchmarks/brick-08-concurrency.md](benchmarks/brick-08-concurrency.md). They are measured on one development machine, so compare scenarios with each other, not against other systems.
 
+## Observability and analytics (Brick 9)
+
+Three kinds of record, each answering a different question:
+
+| Record | Question | Where | Written |
+|---|---|---|---|
+| Logs | What happened inside this process, and why? | stdout, JSON lines (or text) | Background thread, bounded queue (Brick 8) |
+| Usage history (`api_usage`) | What traffic flowed, how fast, and how did it end? | PostgreSQL | Batched in the background; best effort |
+| Audit log (`audit_log`) | Who changed what, and who tried to get in? | PostgreSQL + a log line | Synchronously after the action; never silently dropped |
+
+### Following one request
+
+```
+client --X-Correlation-ID: checkout-42--> gateway                      --> user-service
+                                          request_id  = 6f1c...(new)       request_id  = a083...(new)
+                                          correlation = checkout-42  ----> correlation = checkout-42
+                                          logs, access line, api_usage     logs, access line
+                                          error envelope + X-Request-ID
+```
+
+- `RequestContextMiddleware` (plain ASGI, in `core/`, used by every application) creates the request ID, adopts or creates the correlation ID, stores both in context variables, adds `X-Request-ID` and `X-Correlation-ID` to every response, and writes one access-log line (method, path without query, route, status, duration, bytes, client IP, user, API key, error code). Health probes log at `DEBUG`.
+- Context variables follow the request into every coroutine and task it starts, so any `logger.info(...)` anywhere carries the IDs without passing them around. A filter copies them onto each record in the caller's thread, before the record crosses to the background log writer (which can't see the caller's context).
+- The gateway forwards only a validated correlation ID upstream; services adopt it, so `grep correlation_id=checkout-42` finds every line from every service.
+- Error responses include `request_id`, so a user can quote it.
+
+### Structured logging and redaction
+
+- `LOG_FORMAT=json` writes one object per line: `timestamp` (UTC, ms), `level`, `service`, `logger`, `message`, `request_id`, `correlation_id`, any `extra=` fields, and `exception` as one field. `auto` picks text in development, JSON elsewhere.
+- Nothing sensitive is logged by design: no bodies, no headers, paths without query strings, no passwords or keys in audit details.
+- As a backstop, every log line passes through `core/redaction.py`: values under credential-like keys (`password`, `token`, `authorization`, `api_key`, `secret`, `cookie`...) and credential patterns in text (bearer tokens, JWTs, `qk_` key secrets, `?token=`-style parameters, passwords in URLs) are replaced with `[REDACTED]`.
+
+### Usage history and analytics
+
+Each proxied request (including rejections: 400, 401, 403, 429, 503) becomes one `api_usage` row. Brick 9 adds:
+
+| Column | Purpose |
+|---|---|
+| `endpoint` | Path template (`/api/users/{id}`): numeric, UUID, long hex and long mixed tokens become `{id}`, so statistics group by endpoint, not by user |
+| `error_code` | Why the request failed, in a stable machine-readable form (`rate_limited`, `upstream_timeout`, `circuit_open`, ...); kept when a fallback hid the failure |
+| `request_id`, `correlation_id` | Link the row to the logs and to other services |
+
+`gateway/analytics/` aggregates these rows in the database: summary with percentiles, per endpoint, per user, status codes, time series and error groups, plus keyset-paginated history. Two implementations of one interface (SQL and in-memory) are held to identical results by a shared test suite on in-memory, SQLite and PostgreSQL.
+
+- **Percentiles** are nearest-rank, computed with window functions (`ROW_NUMBER() OVER (PARTITION BY ... ORDER BY duration_ms)` and `COUNT(*) OVER (...)`), which work unchanged on PostgreSQL and SQLite and match the Python implementation exactly.
+- **Time buckets** compile per dialect (`extract(epoch ...)` on PostgreSQL, `strftime('%s', ...)` on SQLite); empty buckets are filled in, so charts show quiet periods as zero.
+- **Bounded cost**: every query has a time window (default 24 h, at most `ANALYTICS_MAX_WINDOW_DAYS`), served by the `occurred_at` indexes; result sizes are capped. Server-error views use a partial index (`WHERE status_code >= 500`), and correlation lookups an index of their own.
+- **Pagination** is keyset (`id < cursor ORDER BY id DESC`): constant cost per page and no skipped or repeated rows while new ones arrive.
+
+### Audit log
+
+`gateway/audit/log.py`. Events: logins (success and failure), registration, API key creation and revocation, user, service-registry and traffic administration, and `403`s on the admin API. Each has the actor (user id, username and API key as a snapshot), the target, redacted details, client IP, request and correlation IDs.
+
+- **Append-only**: no update or delete API, and no foreign keys (`ON DELETE SET NULL` would rewrite history when a user is deleted).
+- **Written after the action succeeds, synchronously.** If the insert fails, the event is logged at `ERROR` with all its fields and the request still succeeds (the change already happened). A transactional outbox would make the audit row atomic with the change; that is a listed improvement.
+- **Also logged** at `INFO` on the `audit` logger, so log-based alerting sees every event.
+
+## Job queue messaging (Brick 10)
+
+The job queue lives in `job_queue/` (not `queue/`, see the naming note below). Brick 10 is its transport layer: how a message gets from a producer to exactly one consumer, and what happens when things go wrong. Task registration, job status, workers, retries, scheduling and crash recovery build on it in Bricks 11-15.
+
+```
+client --POST /queues/default/messages--> gateway (producer)
+                                              | XADD (bounded, Lua)
+                                              v
+                              Redis stream qk:queue:{default}      consumer group "workers"
+                                              | XREADGROUP >
+                       +----------------------+----------------------+
+                       v                                             v
+              consumer "worker-1"                            consumer "worker-2"
+              decode -> handle -> XACK + XDEL                (each message goes to one of them)
+              malformed -> qk:queue:{default}:malformed (atomic move)
+              handler error -> stays in the pending entries list (PEL)
+```
+
+### Choosing the Redis primitive
+
+| | List (`LPUSH`/`BRPOP`) | List, reliable (`BLMOVE` to a processing list) | Pub/Sub | Sorted set | **Stream + consumer group** |
+|---|---|---|---|---|---|
+| Message kept if no consumer is running | Yes | Yes | **No** | Yes | Yes |
+| Consumer crash after receiving | **Lost** (removed on read) | Kept in processing list | Lost | Depends on design | Kept in the PEL |
+| Acknowledgement | None | Hand-written (`LREM`) | None | Hand-written | `XACK` |
+| Several consumers share work | Yes | Yes | No (fan-out) | Needs locking | Yes (group) |
+| Delivery count, idle time per message | No | Hand-written | No | No | Built in (`XPENDING`) |
+| Take over a dead consumer's work | n/a | Hand-written scanner | n/a | Hand-written | `XCLAIM`/`XAUTOCLAIM` |
+| Inspection | `LLEN`, `LRANGE` | Partly | None | `ZRANGE` | `XLEN`, `XINFO`, `XPENDING`, `XRANGE` |
+| Natural fit | Simple best-effort queues | Reliable queues on old Redis | Live notifications | Delayed/scheduled jobs (Brick 14) | **Reliable work queues** |
+
+Streams give at-least-once delivery with acknowledgement, per-message bookkeeping and recovery primitives natively, so the queue uses streams only. Sorted sets will be added in Brick 14 for *delayed* jobs (a different job: ordering by due time), feeding into these same streams, rather than mixing two delivery mechanisms for one queue.
+
+### Design
+
+| Concern | Decision |
+|---|---|
+| Wire format | Stream entry `{v: "1", body: <JSON envelope>}`: `id`, `task`, `payload` (JSON object), `queue`, `created_at`, `correlation_id`, `submitted_by`. JSON, not pickle: language-neutral, readable with `redis-cli`, and decoding can't execute code. Unknown fields are ignored (newer producers); unknown versions are refused. |
+| Keys | `qk:queue:{default}` and `qk:queue:{default}:malformed`. The `{...}` hash tag keeps both in one Redis Cluster slot, so the multi-key scripts remain valid on a cluster. |
+| Consumer group | One per queue (`workers`), created at id `0` with `MKSTREAM`, so messages published before the group existed are still delivered. Work-queue semantics: each message to one consumer. |
+| Acknowledgement | `XACK` then `XDEL` in one Lua script, and only if this call acknowledged it. The stream therefore holds exactly waiting + in-flight messages, and `XLEN` is the queue depth. |
+| Backpressure | `QUEUE_MAX_LENGTH` (default 100,000): the length check and `XADD` run in one Lua script, so concurrent producers can't overshoot. In-flight messages count. A full queue answers `503 Retry-After: 5`. |
+| Message size | `QUEUE_MAX_MESSAGE_BYTES` (64 KiB), checked on the encoded message (and early, from `Content-Length`, on the API). Large data belongs in object storage, with a reference in the payload. |
+| Malformed messages | Anything that fails to decode (missing fields, bad JSON, unknown version, invalid envelope, not UTF-8, too large) is moved to the quarantine stream in one Lua script (copy, `XACK`, `XDEL`) with the reason, the consumer and the original fields, and never retried: it can never succeed (a poison message). The quarantine is capped (`MAXLEN ~`). |
+| Ordering | Strict FIFO per consumer (one message at a time). With several consumers, messages *start* in order but may finish out of order. |
+| Correlation | The envelope carries the submitting request's correlation ID; the consumer processes each message under it (with a fresh request ID), so a job's logs join its request's logs. |
+| Separate Redis client | `QUEUE_REDIS_URL` is independent of `GATEWAY_REDIS_URL`: a cache or rate-limit Redis may evict keys under memory pressure, which must never happen to queue data. Production: `maxmemory-policy noeviction` and AOF persistence. |
+
+### Delivery guarantees
+
+**At-least-once.** A message is removed only after `XACK`. The failure cases:
+
+| What happens | Result |
+|---|---|
+| Consumer crashes before or during the task | Message stays pending for that consumer name; delivered again when it restarts with the same name. (Taking it over from a consumer that never returns, by idle time, is Brick 15.) |
+| Consumer crashes after the task, before `XACK` | **The task runs twice.** Handlers must be idempotent (idempotency keys: Brick 15). |
+| Handler raises | Not acknowledged; stays pending with its delivery count (retries with backoff and a dead-letter queue: Brick 13). The consumer moves on to the next message. |
+| Shutdown (Ctrl+C) mid-task | Task cancelled, not acknowledged, delivered again later. |
+| Redis unreachable | Producers get `503`; consumers log, back off and keep retrying. |
+| Redis itself loses data | Only as durable as Redis persistence: with AOF `everysec`, up to about a second of acknowledged writes can be lost on a crash. |
+
+Exactly-once processing of arbitrary side effects is not possible with any broker; the design target is at-least-once plus idempotent handlers.
+
+### Interfaces
+
+- **HTTP**: `POST /queues/{queue}/messages` (any authenticated caller, `202 Accepted`) and `GET /admin/queues[/{queue}[/messages|/pending|/malformed]]`.
+- **CLI** (`python -m job_queue`): `submit`, `consume` (demo tasks `demo.echo`, `demo.sleep`, `demo.fail`), `stats`, `peek`, `pending`, `malformed`.
+- **Library**: `QueueProducer.submit`, `QueueConsumer(handler).run`, `QueueInspector`.
+
+Readiness doesn't include the queue's Redis: an outage there degrades submission (503) but the gateway keeps serving everything else.
+
 ## Planned evolution
 
 | Brick | Architectural change |
 |---|---|
-| 10–15 | A job queue package and worker processes are added alongside the gateway |
+| 11–15 | Task registry and job lifecycle, worker processes, retries and dead-letter queue, scheduling, crash recovery, on top of the Brick 10 messaging layer |
 
 ## Naming note: no top-level `queue` package
 
-The original target layout includes a top-level `queue/` directory. A top-level package called `queue` would **shadow Python's standard-library `queue` module**, which `logging.handlers`, `concurrent.futures` and many third-party libraries import. This breaks things in confusing ways. When the job queue is introduced (Brick 10) it will live in `job_queue/` instead.
+The original target layout includes a top-level `queue/` directory. A top-level package called `queue` would **shadow Python's standard-library `queue` module**, which `logging.handlers`, `concurrent.futures` and many third-party libraries import. This breaks things in confusing ways. The job queue (Brick 10 onwards) therefore lives in `job_queue/`.

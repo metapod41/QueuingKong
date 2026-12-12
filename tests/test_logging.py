@@ -15,11 +15,13 @@ def test_configure_logging_sets_levels_for_root_and_uvicorn() -> None:
     configure_logging("gateway", "WARNING")
 
     assert logging.getLogger().level == logging.WARNING
-    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+    for name in ("uvicorn", "uvicorn.error"):
         logger = logging.getLogger(name)
         assert logger.level == logging.WARNING
         assert logger.handlers == []  # Uvicorn's own handlers are replaced
         assert logger.propagate is True
+    # Uvicorn's access log is replaced by RequestContextMiddleware's structured one.
+    assert logging.getLogger("uvicorn.access").propagate is False
 
 
 def test_output_contains_service_name_and_message() -> None:

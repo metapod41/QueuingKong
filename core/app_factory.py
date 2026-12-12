@@ -17,6 +17,7 @@ from core.config import BaseServiceSettings
 from core.errors import register_exception_handlers
 from core.health import ReadinessCheck, create_health_router
 from core.logging import configure_logging
+from core.request_context import RequestContextMiddleware
 
 
 def create_app(
@@ -34,7 +35,7 @@ def create_app(
     startup and exited at shutdown. Applications use it to open and close
     long-lived resources such as connection pools.
     """
-    configure_logging(settings.service_name, settings.log_level)
+    configure_logging(settings.service_name, settings.log_level, log_format=settings.effective_log_format)
     logger = logging.getLogger(settings.service_name)
 
     @asynccontextmanager
@@ -63,6 +64,9 @@ def create_app(
     )
     app.state.settings = settings
 
+    # Request/correlation IDs and the access log. Added first, so it wraps every
+    # middleware an application adds later and sees their responses too.
+    app.add_middleware(RequestContextMiddleware, access_log=settings.access_log_enabled)
     register_exception_handlers(app)
     app.include_router(create_health_router(settings, readiness_checks))
     for router in routers:

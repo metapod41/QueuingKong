@@ -6,6 +6,8 @@
     gateway_config                  versioned key/value configuration entries
     api_usage  *---1 users          one row per proxied request (user/key kept nullable:
                *---1 api_keys       history survives deleted accounts and keys)
+    audit_log                       append-only record of security-relevant actions
+                                    (no foreign keys: nothing may rewrite it)
 
 Constraint names follow a fixed convention, so Alembic migrations can refer
 to them by name, identically on every database.
@@ -151,6 +153,16 @@ class ApiUsageRow(Base):
         Index("ix_api_usage_occurred_at", "occurred_at"),
         Index("ix_api_usage_user_id_occurred_at", "user_id", "occurred_at"),
         Index("ix_api_usage_route_name_occurred_at", "route_name", "occurred_at"),
+        # "Show me everything for this correlation ID" (support, debugging).
+        Index("ix_api_usage_correlation_id", "correlation_id"),
+        # Partial index: server errors are a tiny fraction of rows, so an index
+        # over just them is small and makes the error views cheap.
+        Index(
+            "ix_api_usage_server_errors",
+            "occurred_at",
+            postgresql_where=text("status_code >= 500"),
+            sqlite_where=text("status_code >= 500"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
@@ -164,3 +176,40 @@ class ApiUsageRow(Base):
     user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id", ondelete="SET NULL"))
     api_key_id: Mapped[str | None] = mapped_column(String(12), ForeignKey("api_keys.key_id", ondelete="SET NULL"))
     client_ip: Mapped[str | None] = mapped_column(String(64))
+    # Brick 9. Nullable: rows recorded before these columns existed have none.
+    endpoint: Mapped[str | None] = mapped_column(String(256))
+    error_code: Mapped[str | None] = mapped_column(String(40))
+    request_id: Mapped[str | None] = mapped_column(String(32))
+    correlation_id: Mapped[str | None] = mapped_column(String(128))
+
+
+class AuditLogRow(Base):
+    """Security-relevant actions. Append-only: the application never updates or deletes rows.
+
+    The actor is stored as a snapshot (id, username, key id) rather than as a
+    foreign key: a foreign key with ON DELETE SET NULL would rewrite history
+    when a user is deleted, and one without would block the deletion.
+    """
+
+    __tablename__ = "audit_log"
+    __table_args__ = (
+        CheckConstraint("outcome IN ('success', 'failure', 'denied')", name="outcome_valid"),
+        Index("ix_audit_log_occurred_at", "occurred_at"),
+        Index("ix_audit_log_actor_user_id_occurred_at", "actor_user_id", "occurred_at"),
+        Index("ix_audit_log_action_occurred_at", "action", "occurred_at"),
+        Index("ix_audit_log_target_type_target_id", "target_type", "target_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    occurred_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)  # e.g. user.update, auth.login
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    actor_username: Mapped[str | None] = mapped_column(String(64))
+    actor_api_key_id: Mapped[str | None] = mapped_column(String(12))
+    target_type: Mapped[str | None] = mapped_column(String(32))
+    target_id: Mapped[str | None] = mapped_column(String(128))
+    details: Mapped[dict | None] = mapped_column(JSONDocument)
+    client_ip: Mapped[str | None] = mapped_column(String(64))
+    request_id: Mapped[str | None] = mapped_column(String(32))
+    correlation_id: Mapped[str | None] = mapped_column(String(128))

@@ -1,0 +1,370 @@
+# Brick 9: API Analytics and Logging
+_QueuingKong interview notes: concepts, design decisions, and questions with answers_
+
+## 1. How to Pitch This Brick
+
+### The 30-second version
+
+"I made my API gateway observable. Every request gets a request ID, and a correlation ID that travels with it to every downstream service, held in Python context variables so every log line carries both without passing them around. Every service writes structured JSON logs, with a redaction layer that masks tokens, API keys and passwords as a backstop. Each proxied request is recorded in PostgreSQL with a path template and a machine-readable error code, and administrators get analytics endpoints: latency percentiles, per-endpoint and per-user statistics, status codes, error breakdowns, time series and paginated history. Security-relevant actions go to a separate append-only audit log. Analytics are SQL aggregations using window functions, and the same test suite checks hand-computed results on in-memory, SQLite and PostgreSQL."
+
+### The 2-minute version: talk in this order
+
+1. **Three records, three questions:** logs (what happened inside a process), usage history (what traffic flowed), audit log (who changed what). Different volumes, retention and durability needs.
+2. **Tracing a request:** request ID vs correlation ID; context variables; validation of caller-supplied IDs; forwarding to services; the ID in error responses.
+3. **Structured logs:** JSON lines, fields, exceptions as a field, extras; the background writer from Brick 8 and why the request context must be captured in the caller's thread.
+4. **Never log secrets:** don't log bodies, headers or query strings; redaction by key and by pattern as a backstop.
+5. **Analytics:** path templates against cardinality explosion, error codes, window-function percentiles that work on two databases, bounded windows, keyset pagination, a partial index.
+6. **Audit:** append-only, actor snapshots instead of foreign keys, written synchronously after the action, with the log as a second sink.
+7. **Verification:** contract tests with hand-computed numbers on three backends; a real two-process run on PostgreSQL showing the same correlation ID in both services' logs.
+
+> **Interview tip:** Interviewers love the question "how would you debug a slow request across five services?". Answer with the chain: the client quotes the request ID from the error body; that finds the gateway access line; its correlation ID finds every service's lines; the usage row has the duration and the error code. Then mention what's missing for full tracing: spans with parent and child timing, which is OpenTelemetry's job.
+
+## 2. What Was Built
+
+| Component | Module | Role |
+|---|---|---|
+| Request context middleware | `core/request_context.py` | IDs, response headers, one access line per request |
+| JSON / text logging | `core/logging.py` | Formatters, context filter, background writer keeps structure |
+| Redaction | `core/redaction.py` | Masks credentials by key and by pattern |
+| Path templates | `gateway/analytics/endpoints.py` | `/api/users/42` becomes `/api/users/{id}` |
+| Analytics store | `gateway/analytics/store.py` | SQL and in-memory aggregations, one interface |
+| Analytics API | `gateway/analytics/routes.py` | `/admin/analytics/*`, `/auth/me/usage` |
+| Audit log | `gateway/audit/` | Append-only events, `GET /admin/audit` |
+| Migration 0002 | `database/migrations/` | New usage columns, two indexes, `audit_log` |
+
+| Endpoint | Answers |
+|---|---|
+| `/admin/analytics/summary` | Volume, error rate, p50/p95/p99, distinct callers |
+| `/admin/analytics/endpoints` | Which endpoints are busy, slow or failing |
+| `/admin/analytics/users` and `/users/{id}` | Who uses the API and how; who gets rate limited |
+| `/admin/analytics/status-codes` | Distribution by code and class |
+| `/admin/analytics/timeseries` | Patterns over time (minute, hour, day buckets) |
+| `/admin/analytics/errors` | Errors by cause and route, plus the newest failures with IDs |
+| `/admin/analytics/requests` | Filterable history, keyset pagination |
+| `/auth/me/usage` | A caller's own usage |
+| `/admin/audit` | Audit events by action, actor, target, outcome |
+
+## 3. Core Concepts
+
+### 3.1 Logs, metrics, traces, events
+
+- **Logs:** discrete, detailed records of what happened ("why did this request fail?"). High volume, short retention.
+- **Metrics:** numeric aggregates over time (requests per second, p99). Cheap to store, great for alerting, no detail. (Brick 17 adds Prometheus.)
+- **Traces:** a request's path through services, as timed spans with parent and child links. (OpenTelemetry.)
+- **Business events / analytics:** structured records queried later (who used which endpoint). That's the usage table here.
+- This brick does structured logs, correlation (the poor man's trace) and analytics from the event table.
+
+### 3.2 Request ID vs correlation ID
+
+- **Request ID:** one request, one service. Always generated by the receiving service, so it's unique and can't be forged or collide with another client's value.
+- **Correlation ID:** one logical operation across services (and, from Brick 10, background jobs). The edge accepts the caller's value if well-formed, otherwise uses its own request ID; each hop forwards it.
+- A caller-sent `X-Request-ID` is common (proxies, SDKs), so it's adopted as the *correlation* ID, never as our request ID.
+- **Validation:** 1-128 characters from `A-Z a-z 0-9 . _ : -`. The value lands in logs, headers and the database, so free text would allow log injection (newlines, JSON-breaking quotes), header injection or oversized values.
+- Returned on every response, including errors, and inside the error body as `request_id`: the user quotes it, support finds it.
+
+### 3.3 Context variables
+
+- `contextvars.ContextVar` holds per-request values in async code. Each asyncio task runs in a copy of the context it was created in, so values set by the middleware are visible in every coroutine and in every task the request starts, and never leak into other requests.
+- `threading.local` doesn't work for asyncio: many requests share one thread.
+- **Thread boundary:** the Brick 8 background log writer runs in another thread and can't see the request's context. So a filter on the queue handler copies the IDs onto the record *in the caller's thread*, before it is queued.
+- **Reset on exit:** the middleware restores the previous values when it finishes. When one app is called in-process by another (tests use ASGITransport), the inner service would otherwise overwrite the gateway's IDs.
+- **The 500 handler** runs outside the middleware (Starlette's ServerErrorMiddleware is outermost), so the IDs are also kept on the request state and re-bound there.
+
+### 3.4 Structured (JSON) logging
+
+- One JSON object per line: `timestamp` (UTC, milliseconds, Z), `level`, `service`, `logger`, `message`, `request_id`, `correlation_id`, any `extra=` fields as nested objects, and `exception` as a single string field.
+- Log platforms (Loki, Elasticsearch, CloudWatch) index fields directly: `status_code >= 500 AND route = "user-service"` instead of regexes over prose.
+- Multi-line tracebacks become one field, so a stack trace isn't split into 30 separate "log lines".
+- `LOG_FORMAT=auto` uses text for humans in development, JSON in staging and production.
+- **Pitfall fixed:** the standard `QueueHandler.prepare()` formats the whole record into the message, flattening extras and tracebacks. The handler here merges only the message arguments and renders the traceback to text, keeping the structure for the writer thread.
+
+### 3.5 The access log
+
+- One line per request at the outermost layer: method, path (no query string), route, status, duration, response bytes, client IP, user, API key, error code, user agent.
+- Written by a plain ASGI middleware, not `BaseHTTPMiddleware`, which wraps streaming responses and adds overhead.
+- Health probes log at DEBUG: Kubernetes probes every few seconds would otherwise bury everything else.
+- Replaces Uvicorn's access log, which knows none of these fields.
+- 499 for client disconnects: nothing was sent, so the route tells the middleware which status to log.
+
+### 3.6 Never logging secrets
+
+Defence in depth:
+
+1. **Don't collect:** no request or response bodies, no headers, paths without query strings, httpx's own URL logging silenced (Brick 2), passwords and keys never passed to the audit log.
+2. **Validate inputs** that are logged (correlation IDs).
+3. **Redact as a backstop:** by key (`password`, `token`, `authorization`, `api_key`, `secret`, `cookie`, `session`... with an allow-list for `api_key_id` and `token_id`, which are identifiers) and by pattern in text (Bearer/Basic credentials, JWTs, the secret part of `qk_` keys, `?token=`-style parameters, `user:password@` in URLs).
+
+Redaction can never be complete (a password is just a string), which is why it's the last line, not the first. Verified end to end: a real run with `?api_key=...` and a wrong password showed neither in either process's logs.
+
+### 3.7 Endpoint templates and cardinality
+
+- Grouping by raw path gives one row per resource (`/users/1`, `/users/2`...): unbounded **cardinality**, useless statistics, huge GROUP BYs, and in metrics systems an explosion of time series.
+- Identifier-like segments become `{id}` when the row is recorded: numbers, UUIDs, hex strings of 16+ characters, and 20+ character tokens mixing letters and digits. Words like `orders`, `v2` and `me` are kept.
+- Computed at write time (cheap, once) rather than at query time.
+- The better source is the service's own route template (`/users/{user_id}`), but the gateway doesn't know the services' routing tables, so heuristics are the pragmatic choice.
+
+### 3.8 Error codes
+
+- Status codes are too coarse: a 503 can mean overload, an open circuit, no healthy instances, Redis down or the database down. A stable `error_code` column says which.
+- Codes are set where the decision is made (pipeline, route, exception mapping), not reverse-engineered from messages.
+- When a fallback (stale cache, static response) hides a failure, the code is kept with the status the client actually got: the client was served, but operators still see that the upstream failed.
+- A service's own 4xx (404, 422) is not a gateway error and has no code; its 5xx is `upstream_error`.
+
+### 3.9 Analytics in SQL
+
+- **Aggregate in the database**: only result rows cross the network.
+- **Percentiles:** nearest-rank, via window functions: `ROW_NUMBER() OVER (PARTITION BY route, method, endpoint ORDER BY duration_ms)` and `COUNT(*) OVER (PARTITION BY ...)`, then pick the row where `rn = ceil(p * n / 100)`, computed as `(p * n + 99) // 100` in integer arithmetic. This SQL is identical on PostgreSQL and SQLite and matches the Python implementation exactly. (PostgreSQL's `percentile_disc` would give the same answer, but only on PostgreSQL.)
+- **SQLAlchemy 2 gotcha:** `/` is true division; `//` is integer division.
+- **Time buckets:** `floor(epoch seconds / bucket size)`. "Epoch seconds" is spelled differently per database, so a small custom SQL construct compiles to `extract(epoch FROM ...)` on PostgreSQL and `strftime('%s', ...)` on SQLite. Empty buckets are filled in Python so a chart shows zeros, not a shorter line.
+- **Bounded cost:** every query has a time window (default 24 hours, at most 31 days) served by the `occurred_at` indexes; result counts are capped; time series are capped at 1500 points.
+- **Partial index** on `occurred_at WHERE status_code >= 500`: server errors are a tiny fraction of rows, so the index is small and cheap to maintain, and the error views use it.
+
+### 3.10 Keyset pagination
+
+- `WHERE id < :cursor ORDER BY id DESC LIMIT n+1`: the extra row tells whether there's a next page; the last id is the next cursor.
+- vs `OFFSET`: page 1000 with OFFSET reads and discards 100,000 rows; keyset costs the same on every page. And with OFFSET, new rows arriving between requests shift everything: rows are skipped or repeated.
+- Trade-off: no "jump to page 57", only next. Fine for logs and history.
+
+### 3.11 The audit log
+
+- **What:** logins (success and failure, with the attempted username), registrations, API key creation and revocation, user changes, service-registry changes (with the new definition), cache, block and breaker administration, and 403s on the admin API.
+- **Append-only:** no update or delete endpoint; in production the database role would also lack UPDATE and DELETE on the table.
+- **Actor snapshot, no foreign keys:** a foreign key with `ON DELETE SET NULL` would *rewrite* audit rows when a user is deleted; one without would block the deletion. So the actor's id, username and key id are copied.
+- **Synchronous, after the action:** usage rows can be batched and occasionally lost; audit events can't. Admin actions are rare, so the extra round trip is affordable.
+- **Failure handling:** if the insert fails, the change has already committed. The event is logged at ERROR with every field (a second sink) and counted; the request still succeeds. A **transactional outbox** (the audit row inserted in the same transaction as the change) closes the gap.
+- **Not logged:** anonymous 401s on the admin API (scanner noise; they're in the access log and usage history).
+
+### 3.12 Usage history recap (from Brick 7)
+
+Batched in the background, bounded buffer, flushed at shutdown, best effort. Brick 9 adds `endpoint`, `error_code`, `request_id`, `correlation_id`, and records rejections that happen before the pipeline (unsafe paths, gateway not ready), which were previously missing.
+
+## 4. Architecture Decisions: Why A, Not B?
+
+### Why generate our own request ID instead of trusting the caller's?
+
+A caller-supplied ID can collide with another client's, be reused deliberately to confuse investigations, or carry injection payloads. Our own ID is guaranteed unique. The caller's value is still honoured as the correlation ID, after validation.
+
+### Why context variables instead of passing the request ID through function arguments?
+
+Every function that logs would need the parameter, including library code you don't control. Context variables are scoped to the request's tasks automatically and are the standard mechanism (OpenTelemetry uses them too).
+
+### Why build our own JSON formatter instead of python-json-logger or structlog?
+
+About 40 lines with exactly the fields wanted, no dependency, and full control over redaction and the background-writer handoff. structlog is excellent for richer pipelines (processors, bound loggers) and would be a reasonable choice in a larger team.
+
+### Why redact in the formatter rather than at each log call?
+
+Call-site discipline fails eventually (a new developer, an exception message containing a URL). A central backstop catches what slips through. It costs a few regex passes per line, which is small next to the I/O.
+
+### Why record usage in PostgreSQL instead of only in logs?
+
+Logs are for searching single events and are usually kept for days. The usage table supports SQL aggregation, joins with users, per-user self-service views and longer retention. At much larger scale it would move to a columnar store (ClickHouse, BigQuery) fed from a log or event stream.
+
+### Why compute analytics on demand instead of maintaining counters?
+
+Simple, always consistent with the raw data, and flexible (any filter, any window). Pre-aggregated rollups (hourly tables, materialized views) become necessary at higher volumes; the windowed, indexed queries are the right first step.
+
+### Why nearest-rank percentiles instead of interpolated ones?
+
+They return a real observed duration, they're computable with the same portable SQL on both databases, and they match the in-memory implementation exactly, which makes the contract test meaningful. Interpolation (`percentile_cont`) differs only in small samples.
+
+### Why not percentile_disc on PostgreSQL?
+
+It's PostgreSQL-only, so SQLite tests and the in-memory store would need a separate algorithm. The window-function form gives the same answer everywhere.
+
+### Why template paths at write time rather than query time?
+
+Each row is written once and read many times; doing the work once is cheaper, and GROUP BY on a stored column can use indexes. The raw path is kept too.
+
+### Why keyset pagination instead of OFFSET?
+
+Constant cost per page, and no duplicates or gaps while new rows arrive, which they always do in a live usage table.
+
+### Why a separate audit table instead of a flag on usage rows?
+
+Different lifecycle and guarantees: audit events are rare, must never be dropped, are kept for years, and record actors and targets. Usage rows are high volume, best effort and expire sooner.
+
+### Why write audit events after the action instead of in the same transaction?
+
+The repositories each own their transaction (Brick 7), so sharing one would mean a unit-of-work refactor across every admin path. Writing afterwards, with the log as a fallback sink, is a deliberate interim step; the outbox pattern is the stated upgrade.
+
+### Why audit failed logins but not every 401?
+
+Failed password logins indicate credential attacks and are already rate-limited (Brick 4), so their volume is bounded. Anonymous 401s on any endpoint are mostly scanners: high volume, low value, and already in the access log.
+
+### Why record the attempted username on failed logins?
+
+It's how targeted attacks (one account, many IPs) are spotted. The usual risk is a password typed into the username field; here usernames are validated to a short lowercase alphabet before authentication, so a typical password fails validation (422) and never reaches the audit log.
+
+### Why no foreign keys on the audit table?
+
+History must be immutable. `SET NULL` would modify past rows; `RESTRICT` would block legitimate deletions; `CASCADE` would delete the audit trail of a deleted user, exactly when it might be needed.
+
+## 5. Interview Questions and Answers
+
+#### Fundamentals
+
+### Q1. What's the difference between logs, metrics and traces?
+
+Logs record individual events in detail; metrics are numeric aggregates over time, cheap and ideal for alerts; traces follow one request across services as timed spans. You alert on metrics, investigate with traces, and find the detail in logs.
+
+### Q2. What is a correlation ID and how does it propagate?
+
+An identifier for one logical operation across services. The edge accepts or creates it, every service logs it and forwards it in a header (`X-Correlation-ID` here, `traceparent` in W3C Trace Context), so one search finds every service's lines.
+
+### Q3. Why structured logs instead of plain text?
+
+Fields are queryable without regexes, values with spaces or newlines can't break parsing, multi-line exceptions stay one record, and adding a field doesn't break existing queries.
+
+### Q4. What should never be logged?
+
+Passwords, tokens, API keys, session cookies, full card numbers, and in most systems request bodies and personal data beyond what's needed. Also query strings, which often carry tokens.
+
+### Q5. What are p50, p95 and p99, and why not the average?
+
+The durations below which 50%, 95% and 99% of requests fall. Averages hide the tail: a few 10-second requests barely move the mean but ruin the experience for those users. SLOs are usually written on p95 or p99.
+
+### Q6. Why does a usage table need a time-window filter?
+
+Without one, every query scans the whole table, which only grows. A window bounded by an indexed timestamp keeps cost proportional to the period asked for.
+
+### Q7. What is an audit log, and how does it differ from an application log?
+
+A durable, append-only record of who did what to which resource, when, from where and with what outcome, kept for compliance and investigations. Application logs are for debugging, sampled or dropped freely and kept briefly.
+
+#### Intermediate
+
+### Q8. How do context variables work with asyncio?
+
+Each task runs in a copy of the context it was created in. Setting a variable in a request's task affects that task and tasks it creates afterwards, not other requests. Threads don't share them, which is why the log filter runs before records cross to the writer thread.
+
+### Q9. What happens to the request ID inside the 500 error handler, and why?
+
+Starlette's ServerErrorMiddleware is outermost, so the handler runs after the request middleware has restored the context. The IDs are kept on the request state too, and the handler re-binds them, so the traceback log line and the response carry them.
+
+### Q10. How do you validate a caller-supplied correlation ID, and why bother?
+
+A strict regex: 1-128 characters from a safe alphabet, starting with a letter or digit. Without it, a value containing newlines or quotes could forge log lines or break JSON, and a huge value could bloat every log line and row.
+
+### Q11. How did you avoid high cardinality in endpoint statistics?
+
+Identifier-like path segments are replaced by `{id}` when the request is recorded, so `/api/users/42` and `/api/users/43` group together. The raw path is kept for history.
+
+### Q12. How do you compute a percentile in SQL portably?
+
+Rank rows with `ROW_NUMBER() OVER (PARTITION BY group ORDER BY duration)` and count them with `COUNT(*) OVER (PARTITION BY group)`, then take the duration where the row number equals `ceil(p * n / 100)`. Window functions exist in PostgreSQL, SQLite, MySQL 8 and others.
+
+### Q13. Why is OFFSET pagination a problem on a growing table?
+
+The database still reads and discards all skipped rows, so deep pages get slower, and rows inserted between page loads shift the offsets, causing duplicates or gaps. Keyset pagination avoids both.
+
+### Q14. What is a partial index and when is it worth it?
+
+An index over only the rows matching a predicate (here `status_code >= 500`). Worth it when queries target a small, well-defined subset: the index is small, cheap to maintain, and selective.
+
+### Q15. How do you make sure the SQL and in-memory analytics agree?
+
+One contract test suite with a hand-computed dataset, run against in-memory, SQLite and PostgreSQL. Every expected number was worked out by hand, so the implementations can't agree on a wrong answer.
+
+### Q16. Why did you need a custom SQL construct for time buckets?
+
+Epoch extraction differs by database (`extract(epoch FROM ...)` vs `strftime('%s', ...)`). A SQLAlchemy construct with per-dialect compilation keeps the query code identical.
+
+### Q17. What happens if the audit insert fails?
+
+The action already succeeded, so the request succeeds. The event is logged at ERROR with all its fields, which log alerting can catch, and a counter is incremented. Nothing is lost silently.
+
+#### Advanced and system design
+
+### Q18. How would you move from correlation IDs to full distributed tracing?
+
+Adopt OpenTelemetry: instrument FastAPI and httpx, propagate W3C `traceparent` instead of a custom header, export spans to a collector (Jaeger, Tempo). Keep putting the trace ID in logs, so logs and traces link both ways.
+
+### Q19. How would you scale analytics to billions of rows?
+
+Time-partition `api_usage` (drop old partitions for retention), keep hourly rollups per route, endpoint and user (incrementally maintained), serve dashboards from rollups, and ship raw events to a columnar store (ClickHouse, BigQuery) via a stream (Kafka) for ad-hoc analysis. Percentiles at scale use sketches (t-digest, HDR histograms) that can be merged across rollups.
+
+### Q20. Why can't you average p95 values across hours?
+
+Percentiles aren't additive: the p95 of a day isn't the mean of 24 hourly p95s. You need the raw data or mergeable sketches (t-digest, HDR histogram) per bucket.
+
+### Q21. How would you make the audit log tamper-evident?
+
+Hash-chain the events (each row stores a hash of its content plus the previous row's hash), periodically anchor the latest hash externally, ship events to write-once storage (object lock, WORM), and deny UPDATE and DELETE to the application's database role.
+
+### Q22. What is the transactional outbox pattern, and how would it apply here?
+
+Write the business change and an outbox row in the same transaction; a separate process publishes outbox rows afterwards. For auditing, the audit row itself is the outbox: atomic with the change, so a change can never exist without its audit event.
+
+### Q23. How would you handle log volume and cost?
+
+Sample successful access logs (keep all errors), log health checks at DEBUG, set retention per level, move analytics to the usage store instead of logs, and drop noisy library logs. Always keep error and audit events in full.
+
+### Q24. How would you handle personal data (GDPR) in logs and analytics?
+
+Minimise: IPv6 addresses are already bucketed to /64, usernames aren't in usage rows (only ids). Set retention periods, pseudonymise identifiers in analytics, and support deletion: a user's usage rows keep `user_id` with `ON DELETE SET NULL`, while audit records may be retained under a legal basis.
+
+#### Scenario and debugging
+
+### Q25. A user says "I got a 503" and sends a request ID. What do you do?
+
+Search logs for the request ID: the gateway access line shows the route, duration and `error_code` (for example `circuit_open` vs `gateway_overloaded`). Its correlation ID finds the upstream service's lines. `/admin/analytics/requests?request_id=...` gives the stored row; `/admin/analytics/errors` shows whether it was isolated or part of a pattern.
+
+### Q26. p95 latency doubled after a deploy. How do you find the cause?
+
+Compare `/admin/analytics/endpoints` before and after (same window length) to find which endpoint's p95 moved, check `/timeseries` for when it started, then `/errors` for timeouts or retries, then the slow requests' logs by correlation ID.
+
+### Q27. Someone's API key was leaked. What can you reconstruct?
+
+From usage history: every request made with that `api_key_id` (time, endpoints, statuses, client IP buckets). From the audit log: when the key was created and by whom, and when it was revoked.
+
+### Q28. An admin disabled the wrong account. How do you show who did it?
+
+`GET /admin/audit?action=user.update&target_id=<user id>`: the actor's id and username, the time, the client IP, the change (`{"disabled": true}`) and the request ID to find the surrounding logs.
+
+### Q29. Logs show `request_id` values from a backend service inside the gateway's records in tests. Why?
+
+An in-process service shares the gateway's task, so its middleware overwrote the context variables. Fix: restore the previous values on exit (this project's middleware does).
+
+### Q30. The analytics endpoints became slow. What would you check?
+
+The query plans (`EXPLAIN ANALYZE`): is the `occurred_at` index used, is the window too wide, are statistics stale? Then add rollups, partition by time, or cap windows further.
+
+#### Project and behavioural
+
+### Q31. What was the most interesting problem in this brick?
+
+The interaction between context variables and the background log writer: the writer thread can't see the request's context, and the standard queue handler flattens structured records. The filter had to run in the caller's thread, and the handler had to keep extras and exceptions separate.
+
+### Q32. What would you do differently with more time?
+
+OpenTelemetry tracing and metrics, an audit outbox in the same transaction as each change, hourly rollups and time partitioning, retention jobs, log sampling, and route templates taken from the services' OpenAPI specs instead of heuristics.
+
+### Q33. What are the known limitations?
+
+Audit writes aren't atomic with the change; usage history is best effort; analytics are computed on demand (fine at this scale, not at billions of rows); path templating is heuristic; correlation IDs give grouping, not span timing; no retention or purge job yet.
+
+---
+
+## 6. Quick Revision Cheat Sheet
+
+| Topic | One-line answer |
+|---|---|
+| Logs / usage / audit | Debugging / traffic analytics / who changed what |
+| Request ID | Per service and request; always self-generated |
+| Correlation ID | Per operation; validated, forwarded, adopted by services |
+| contextvars | Per-task context; works with asyncio, not threading.local |
+| Thread boundary | Copy IDs onto the record before it reaches the writer thread |
+| 500 handler | Outside the middleware; re-bind IDs from request state |
+| JSON logs | Fields queryable; exception as one field |
+| Access log | Outermost ASGI middleware; no query string; probes at DEBUG |
+| Secrets | Don't collect; validate; redact by key and pattern |
+| Cardinality | Template paths: `/users/{id}` |
+| Error codes | Precise cause beyond the status code |
+| Percentiles | Nearest rank; window functions; `//` for integer division |
+| Time buckets | floor(epoch / size); per-dialect SQL; fill gaps |
+| Partial index | Index only `status_code >= 500` |
+| Keyset paging | `id < cursor ORDER BY id DESC LIMIT n+1` |
+| Audit | Append-only; actor snapshot; no FKs; sync after action; log fallback |
+| Outbox | Change + event in one transaction |
+| At scale | Partitions, rollups, sketches, columnar store, OpenTelemetry |

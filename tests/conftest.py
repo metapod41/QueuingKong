@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 from pwdlib.hashers.argon2 import Argon2Hasher
 
 from gateway.config import GatewaySettings
+from job_queue.config import QueueSettings
 from gateway.main import build_app as build_gateway
 from services.notification_service.config import NotificationServiceSettings
 from services.notification_service.main import build_app as build_notification_service
@@ -76,6 +77,8 @@ def build_test_gateway(
     redis_client=None,
     clock=None,
     database_engine=None,
+    queue_settings: QueueSettings | None = None,
+    queue_redis_client=None,
     **overrides,
 ) -> FastAPI:
     return build_gateway(
@@ -85,6 +88,8 @@ def build_test_gateway(
         redis_client=redis_client or fake_redis(),
         clock=clock,
         database_engine=database_engine,
+        queue_settings=queue_settings or QueueSettings(_env_file=None),
+        queue_redis_client=queue_redis_client or fake_redis(),
     )
 
 

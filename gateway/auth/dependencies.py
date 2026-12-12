@@ -55,7 +55,9 @@ async def get_optional_principal(
     _bearer: Annotated[object, Security(bearer_scheme)] = None,
     _api_key: Annotated[object, Security(api_key_scheme)] = None,
 ) -> Principal | None:
-    return await authenticate_headers(get_auth_service(request), request.headers)
+    principal = await authenticate_headers(get_auth_service(request), request.headers)
+    request.state.principal = principal  # for the access log and the audit log
+    return principal
 
 
 async def get_current_principal(

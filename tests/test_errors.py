@@ -5,17 +5,19 @@ from core.app_factory import create_app
 from gateway.config import GatewaySettings
 
 
-def _assert_error_envelope(body: dict, status_code: int) -> None:
+def _assert_error_envelope(body: dict, status_code: int, headers=None) -> None:
     assert set(body) == {"error"}
-    assert set(body["error"]) == {"status_code", "message", "details"}
+    assert set(body["error"]) == {"status_code", "message", "details", "request_id"}
     assert body["error"]["status_code"] == status_code
+    if headers is not None:  # the ID a client quotes is the one in the header and the logs
+        assert body["error"]["request_id"] == headers["x-request-id"]
 
 
 def test_unknown_route_returns_json_404(gateway_client: TestClient) -> None:
     response = gateway_client.get("/does-not-exist")
 
     assert response.status_code == 404
-    _assert_error_envelope(response.json(), 404)
+    _assert_error_envelope(response.json(), 404, response.headers)
     assert response.json()["error"]["message"] == "Not Found"
 
 
@@ -52,7 +54,8 @@ def test_unhandled_exception_returns_generic_500() -> None:
         response = client.get("/boom")
 
     assert response.status_code == 500
-    _assert_error_envelope(response.json(), 500)
+    _assert_error_envelope(response.json(), 500, response.headers)
+    assert response.headers["x-correlation-id"] == response.headers["x-request-id"]
     assert response.json()["error"]["message"] == "Internal server error"
     assert "hunter2" not in response.text
     assert "RuntimeError" not in response.text

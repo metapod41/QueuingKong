@@ -122,6 +122,11 @@ class GatewaySettings(BaseServiceSettings):
     usage_batch_size: int = Field(default=500, ge=1, le=10_000)
     usage_buffer_limit: int = Field(default=10_000, ge=100, le=1_000_000)
 
+    # Analytics and audit (Brick 9). Analytics queries scan the usage table, so
+    # the time window one request may cover is capped.
+    analytics_max_window_days: int = Field(default=31, ge=1, le=366)
+    audit_log_enabled: bool = True
+
     # Concurrency and load shedding (proxied traffic)
     # At most this many requests are in flight (until their responses finish
     # streaming); up to admission_queue_size more wait FIFO, each for at most

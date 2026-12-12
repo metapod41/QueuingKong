@@ -226,7 +226,10 @@ def test_transport_failures_map_to_gateway_errors(make_gateway, make_recorder, e
     response = client.get("/api/users/1?token=secret")
 
     assert response.status_code == status
-    assert response.json() == {"error": {"status_code": status, "message": message, "details": None}}
+    request_id = response.headers["x-request-id"]
+    assert response.json() == {
+        "error": {"status_code": status, "message": message, "details": None, "request_id": request_id}
+    }
     assert "127.0.0.1" not in response.text  # internal addresses are not exposed
 
 

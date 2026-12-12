@@ -34,6 +34,8 @@ Prefix each name below, e.g. `GATEWAY_PORT`.
 | `RELOAD` | bool | `false` | Auto-restart on code changes. Development only. |
 | `SERVICE_NAME` | string | per application | Name shown in logs and health responses. |
 | `GRACEFUL_SHUTDOWN_SECONDS` | float, 0–600 | `30` | On SIGTERM/Ctrl+C, stop accepting connections and give in-flight requests this long to finish before they are cancelled. |
+| `LOG_FORMAT` | `auto` \| `json` \| `text` (case-insensitive) | `auto` | `json`: one JSON object per line (for log collectors). `text`: aligned columns for a terminal. `auto`: text in `development` and `testing`, JSON in `staging` and `production`. |
+| `ACCESS_LOG_ENABLED` | bool | `true` | One structured log line per HTTP request (replaces Uvicorn's access log). Health probes are logged at `DEBUG`. |
 
 ## Gateway settings
 
@@ -133,6 +135,24 @@ alembic upgrade head          # or: python -m database.migrate
 
 The gateway refuses to start against a database that isn't at the expected schema revision.
 
+## Job queue settings
+
+Read by the gateway (the producer) and by every consumer process, so they always agree.
+
+| Variable | Default | Description |
+|---|---|---|
+| `QUEUE_REDIS_URL` | `redis://127.0.0.1:6379/0` | Redis holding the queues. Separate from `GATEWAY_REDIS_URL` because queue data must never be evicted: in production use a Redis with `maxmemory-policy noeviction` and AOF persistence. Only host, port and db are logged. |
+| `QUEUE_KEY_PREFIX` | `qk:queue` | Key namespace. Streams are `<prefix>:{<queue>}` and `<prefix>:{<queue>}:malformed`. |
+| `QUEUE_QUEUES` | `["default"]` | JSON list of queues producers may publish to. Names: 1-48 of `a-z 0-9 _ -`, starting with a letter. |
+| `QUEUE_CONSUMER_GROUP` | `workers` | Consumer group every consumer joins (each message goes to one member). |
+| `QUEUE_MAX_LENGTH` | `100000` | Messages a queue may hold (waiting + in flight) before submissions get `503`. `0` = unbounded. |
+| `QUEUE_MAX_MESSAGE_BYTES` | `65536` | Largest encoded message. Bigger submissions get `413`. |
+| `QUEUE_READ_BLOCK_MS` | `5000` | How long a consumer's read waits for new messages. Also bounds how long shutdown waits for an idle consumer. |
+| `QUEUE_READ_COUNT` | `10` | Messages fetched per read. |
+| `QUEUE_MALFORMED_MAX_LENGTH` | `10000` | Quarantined entries kept per queue (approximately; oldest trimmed). |
+| `QUEUE_REDIS_SOCKET_TIMEOUT_SECONDS` | `1` | Reply timeout (consumers add the read block time). |
+| `QUEUE_REDIS_CONNECT_TIMEOUT_SECONDS` | `1` | Connect timeout. |
+
 ## Redis settings
 
 | Variable | Type | Default | Description |
@@ -202,6 +222,15 @@ All limits are per gateway process. With N instances, the cluster admits N times
 | `GATEWAY_UPSTREAM_KEEPALIVE_EXPIRY_SECONDS` | `5` | Idle upstream connections are closed after this long. Keep it below the upstream's own idle timeout. |
 | `GATEWAY_LOOP_MONITOR_ENABLED` | `true` | Measure event-loop lag (exposed at `/admin/runtime`). |
 | `GATEWAY_LOOP_LAG_WARNING_MS` | `100` | Lag above this is counted as a blocked-loop event and logged (at most every 10 s). |
+
+## Analytics and audit settings
+
+| Variable | Default | Description |
+|---|---|---|
+| `GATEWAY_ANALYTICS_MAX_WINDOW_DAYS` | `31` (1–366) | Longest time window one analytics or audit query may cover. Each query scans the rows in its window. |
+| `GATEWAY_AUDIT_LOG_ENABLED` | `true` | Record security-relevant actions in the audit log. |
+
+Usage history itself is controlled by the `GATEWAY_USAGE_*` settings above.
 
 ## Fault-tolerance settings
 

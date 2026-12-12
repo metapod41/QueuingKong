@@ -68,6 +68,14 @@ def _www_authenticate(exc: AuthError) -> dict[str, str] | None:
 async def auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
     if exc.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
         logger.info("Access denied (%d) on %s %s: %s", exc.status_code, request.method, request.url.path, exc.reason)
+    # An authenticated caller trying the admin API without the role is worth an
+    # audit record (anonymous 401s are scanner noise; they stay in the logs).
+    audit = getattr(request.app.state, "audit", None)
+    if exc.status_code == status.HTTP_403_FORBIDDEN and request.url.path.startswith("/admin") and audit is not None:
+        await audit.record(
+            request, "authorization.denied", outcome="denied",
+            details={"method": request.method, "path": request.url.path, "reason": exc.reason},
+        )
     return error_response(exc.status_code, exc.public_message, headers=_www_authenticate(exc))
 
 
