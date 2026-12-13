@@ -1,7 +1,13 @@
 """A basic queue consumer: read, decode, handle, acknowledge.
 
 Processing is sequential, one message at a time, so a single consumer
-handles its queue in strict FIFO order. Several consumers in the same group
+handles each lane of its queue in strict FIFO order.
+
+Priority lanes (Brick 11) are read in strict priority order: before each
+batch, the consumer checks the high lane, then normal, then low, without
+waiting; only when all are empty does it block on all of them at once. A
+steady stream of high-priority work therefore starves the low lane;
+weighted or aging policies are Brick 14. Several consumers in the same group
 share the queue (each message goes to one of them), at the cost of global
 ordering. Concurrent execution and worker fleets are Brick 12.
 
@@ -30,11 +36,24 @@ from redis.exceptions import RedisError
 
 from core.request_context import bind_request_context, new_request_id
 from job_queue.broker import Entry, StreamBroker
-from job_queue.messages import MalformedMessage, Message, decode
+from job_queue.messages import PRIORITIES, MalformedMessage, Message, Priority, decode
 
 logger = logging.getLogger(__name__)
 
 Handler = Callable[[Message], Awaitable[None]]
+
+
+class RejectMessage(Exception):
+    """Raised by a handler for a message that decodes but can never be processed.
+
+    The consumer quarantines it like a malformed message (for example a job
+    message whose job record doesn't exist).
+    """
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+        self.detail = detail
 
 
 @dataclass
@@ -56,6 +75,7 @@ class QueueConsumer:
         count: int | None = None,
         block_ms: int | None = None,
         error_backoff: float = 1.0,
+        priorities: tuple[Priority, ...] = ("normal",),
     ) -> None:
         self.broker = broker
         self.queue = queue
@@ -64,30 +84,57 @@ class QueueConsumer:
         self.count = count or broker.settings.read_count
         self.block_ms = block_ms if block_ms is not None else broker.settings.read_block_ms
         self.error_backoff = error_backoff
+        # Always consumed highest first, whatever order they were given in.
+        self.priorities = tuple(p for p in PRIORITIES if p in priorities)
+        if not self.priorities:
+            raise ValueError("at least one priority lane is required")
         self.stats = ConsumerStats()
 
     async def start(self) -> None:
-        await self.broker.ensure_group(self.queue)
+        for priority in self.priorities:
+            await self.broker.ensure_group(self.queue, priority)
 
     async def recover_pending(self) -> int:
         """Process messages this consumer name received before but never acknowledged."""
         handled = 0
-        after = "0"
-        while True:
-            entries = await self.broker.read_own_pending(self.queue, self.name, count=self.count, after=after)
-            if not entries:
-                return handled
-            for entry in entries:
-                await self._process(entry)
-                handled += 1
-            after = entries[-1].stream_id  # failed ones stay pending; don't loop on them
-            self.stats.recovered += len(entries)
+        for priority in self.priorities:
+            after = "0"
+            while True:
+                entries = await self.broker.read_own_pending(
+                    self.queue, self.name, count=self.count, after=after, priority=priority
+                )
+                if not entries:
+                    break
+                for entry in entries:
+                    await self._process(entry)
+                    handled += 1
+                after = entries[-1].stream_id  # failed ones stay pending; don't loop on them
+                self.stats.recovered += len(entries)
+        return handled
 
     async def poll_once(self, block_ms: int | None = None) -> int:
-        """Read up to ``count`` new messages (waiting up to ``block_ms``) and process them."""
-        entries = await self.broker.read_new(
-            self.queue, self.name, count=self.count, block_ms=self.block_ms if block_ms is None else block_ms
-        )
+        """Read up to ``count`` new messages (waiting up to ``block_ms``) and process them.
+
+        Strict priority: the first non-empty lane, checked highest first
+        without waiting; if all are empty, block on all of them together.
+        """
+        block = self.block_ms if block_ms is None else block_ms
+        entries: list[Entry] = []
+        if len(self.priorities) == 1:
+            entries = await self.broker.read_new(
+                self.queue, self.name, count=self.count, block_ms=block, priority=self.priorities[0]
+            )
+        else:
+            for priority in self.priorities:
+                entries = await self.broker.read_new(
+                    self.queue, self.name, count=self.count, block_ms=None, priority=priority
+                )
+                if entries:
+                    break
+            else:
+                entries = await self.broker.read_new_any(
+                    self.queue, self.name, self.priorities, count=1, block_ms=block
+                )
         for entry in entries:
             await self._process(entry)
         return len(entries)
@@ -111,7 +158,7 @@ class QueueConsumer:
     async def _process(self, entry: Entry) -> None:
         if entry.fields is None:
             # Deleted while pending (e.g. by an operator): nothing to run; clear it.
-            await self.broker.ack(self.queue, entry.stream_id)
+            await self.broker.ack(self.queue, entry.stream_id, entry.priority)
             return
         try:
             message = decode(entry.fields, self.broker.settings.max_message_bytes)
@@ -128,12 +175,19 @@ class QueueConsumer:
         with bind_request_context(new_request_id(), message.correlation_id or message.id):
             try:
                 await self.handler(message)
+            except RejectMessage as exc:
+                await self.broker.quarantine(
+                    self.queue, entry, reason=exc.reason, detail=exc.detail, consumer=self.name
+                )
+                self.stats.malformed += 1
+                logger.warning("Quarantined message %s on '%s': %s", entry.stream_id, self.queue, exc.reason)
+                return
             except Exception:
                 self.stats.failed += 1
                 logger.exception(
                     "Task '%s' failed for message %s; left pending for redelivery", message.task, message.id
                 )
                 return
-            await self.broker.ack(self.queue, entry.stream_id)
+            await self.broker.ack(self.queue, entry.stream_id, entry.priority)
             self.stats.processed += 1
             logger.info("Processed '%s' (message %s, stream id %s)", message.task, message.id, entry.stream_id)

@@ -8,6 +8,7 @@
                *---1 api_keys       history survives deleted accounts and keys)
     audit_log                       append-only record of security-relevant actions
                                     (no foreign keys: nothing may rewrite it)
+    jobs       *---1 users          background jobs and their lifecycle (Brick 11)
 
 Constraint names follow a fixed convention, so Alembic migrations can refer
 to them by name, identically on every database.
@@ -213,3 +214,36 @@ class AuditLogRow(Base):
     client_ip: Mapped[str | None] = mapped_column(String(64))
     request_id: Mapped[str | None] = mapped_column(String(32))
     correlation_id: Mapped[str | None] = mapped_column(String(128))
+
+
+class JobRow(Base):
+    """One background job. The source of truth for its status (the Redis message only triggers it)."""
+
+    __tablename__ = "jobs"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending', 'running', 'completed', 'failed')", name="status_valid"),
+        CheckConstraint("priority IN ('high', 'normal', 'low')", name="priority_valid"),
+        CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        # Ids are UUIDv7 (time-ordered): "newest first" per filter is an index range scan on (filter, id).
+        Index("ix_jobs_status_id", "status", "id"),
+        Index("ix_jobs_submitted_by_id", "submitted_by", "id"),
+        Index("ix_jobs_task_id", "task", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    task: Mapped[str] = mapped_column(String(100), nullable=False)
+    queue: Mapped[str] = mapped_column(String(48), nullable=False)
+    priority: Mapped[str] = mapped_column(String(8), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONDocument, nullable=False)
+    result: Mapped[dict | list | str | int | float | None] = mapped_column(JSONDocument)
+    error: Mapped[dict | None] = mapped_column(JSONDocument)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    worker: Mapped[str | None] = mapped_column(String(128))
+    # Jobs are operational records, not audit history: a deleted user's jobs keep running, unattributed.
+    submitted_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id", ondelete="SET NULL"))
+    correlation_id: Mapped[str | None] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime)

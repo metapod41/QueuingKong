@@ -152,6 +152,10 @@ Read by the gateway (the producer) and by every consumer process, so they always
 | `QUEUE_MALFORMED_MAX_LENGTH` | `10000` | Quarantined entries kept per queue (approximately; oldest trimmed). |
 | `QUEUE_REDIS_SOCKET_TIMEOUT_SECONDS` | `1` | Reply timeout (consumers add the read block time). |
 | `QUEUE_REDIS_CONNECT_TIMEOUT_SECONDS` | `1` | Connect timeout. |
+| `QUEUE_TASK_MODULES` | `["job_queue.tasks.demo"]` | JSON list of modules imported at startup by the gateway and workers; each registers tasks with `@task`. |
+| `QUEUE_DATABASE_URL` | unset | Database holding job records, for workers and the CLI: the same database as `GATEWAY_DATABASE_URL` (the gateway itself uses its own setting). Job commands refuse to run without it. |
+| `QUEUE_DEFAULT_TASK_TIMEOUT_SECONDS` | `300` | Timeout for tasks that don't set `timeout_seconds`. |
+| `QUEUE_MAX_RESULT_BYTES` | `65536` | Largest stored task result (JSON). Larger results are replaced by a note; the job still completes. |
 
 ## Redis settings
 

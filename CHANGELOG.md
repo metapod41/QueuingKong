@@ -5,6 +5,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-13
+
+Brick 11: custom job queue engine.
+
+### Added
+- Task registry with a `@task` decorator: Pydantic payload models, default queue and priority, timeouts, required roles; async or sync functions (sync run in a thread); `JobContext` for tasks that want it. Built-in demo tasks (`demo.echo`, `demo.sleep`, `demo.fail`, `demo.word_count`), loaded from `QUEUE_TASK_MODULES`.
+- Job records in PostgreSQL (`jobs` table, migration `0003`) with UUIDv7 ids and a `pending -> running -> completed | failed` lifecycle enforced by conditional updates; in-memory store for development.
+- `QueueManager`: validate, record, select the priority lane, publish; jobs that can't be queued are marked `enqueue_failed`.
+- `JobRunner`: executes registered tasks with timeouts, records results and errors (credentials masked), skips duplicate deliveries of finished jobs, quarantines messages without a job record, restarts jobs interrupted by a dead worker.
+- Priority lanes per queue (`high`, `normal`, `low`) consumed in strict priority order; per-lane length limits and inspection.
+- API: `GET /tasks`, `POST /jobs`, `GET /jobs`, `GET /jobs/{id}`, `GET /admin/jobs`, `/admin/jobs/stats`, `/admin/jobs/{id}`; `priority` parameter on `/admin/queues` endpoints.
+- CLI: `tasks`, `submit`, `worker`, `job`, `jobs`, plus lane-aware `stats`, `peek`, `pending`.
+- Settings: `QUEUE_TASK_MODULES`, `QUEUE_DATABASE_URL`, `QUEUE_DEFAULT_TASK_TIMEOUT_SECONDS`, `QUEUE_MAX_RESULT_BYTES`.
+- About 95 tests, including the store contract on in-memory, SQLite and PostgreSQL, concurrent completions on PostgreSQL, and a multi-process test (gateway records and queues, a separate worker runs by priority).
+
+### Changed
+- Raw message submission (`POST /queues/{queue}/messages`, CLI `submit`/`consume` of raw messages) is replaced by the job API and `worker` command.
+- The message envelope gains an optional `priority` field (version 1 messages without it remain valid).
+- Queue reads with a block time of 0 no longer wait: Redis treats `BLOCK 0` as "forever".
+
+### Fixed
+- Redaction missed `key=value` credentials at the start of text or right after a quote or bracket (for example an exception message `token=...`).
+
 ## [0.10.0] - 2026-12-12
 
 Brick 10: message queues and producer-consumer architecture.

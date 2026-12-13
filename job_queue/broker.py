@@ -23,6 +23,12 @@ Keys use a hash tag (``qk:queue:{default}``): a queue's stream and its
 malformed-message stream hash to the same Redis Cluster slot, so the Lua
 scripts that touch both stay valid if the deployment moves to a cluster.
 
+Priority lanes (Brick 11): each queue has three streams, ``qk:queue:{default}``
+(normal, the Brick 10 key), ``qk:queue:{default}:high`` and
+``qk:queue:{default}:low``. The shared hash tag keeps all of a queue's lanes in
+one slot, so one ``XREADGROUP`` can block on all three. Which lane a message
+goes to is chosen from its priority when it is published.
+
 Acknowledged entries are deleted (``XACK`` + ``XDEL`` in one script), so a
 stream holds exactly the waiting and in-flight messages; ``XLEN`` is the
 queue depth. That is correct because each queue has exactly one consumer
@@ -40,7 +46,7 @@ from redis.exceptions import ResponseError
 
 from core.redis import create_redis_client
 from job_queue.config import QueueSettings
-from job_queue.messages import Message, encode
+from job_queue.messages import PRIORITIES, Message, Priority, encode
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +98,7 @@ class Entry:
 
     stream_id: str
     fields: dict[bytes, bytes] | None
+    priority: Priority = "normal"  # the lane it was read from
 
 
 def _str(value: Any) -> str:
@@ -106,6 +113,11 @@ def stream_id_parts(stream_id: str) -> tuple[int, int]:
 def stream_id_time(stream_id: str) -> datetime:
     """Stream ids start with the Redis server's clock in milliseconds: the enqueue time."""
     return datetime.fromtimestamp(stream_id_parts(stream_id)[0] / 1000, UTC)
+
+
+def _block(block_ms: int | None) -> int | None:
+    """Redis treats ``BLOCK 0`` as "wait forever"; here 0 (or less) means "don't wait"."""
+    return block_ms if block_ms is not None and block_ms > 0 else None
 
 
 def create_queue_redis(settings: QueueSettings, *, blocking_reads: bool = False, max_connections: int = 20) -> Redis:
@@ -129,82 +141,106 @@ class StreamBroker:
         self._publish = redis.register_script(_PUBLISH)
         self._ack = redis.register_script(_ACK)
         self._quarantine = redis.register_script(_QUARANTINE)
-        self._groups_ready: set[str] = set()
+        self._groups_ready: set[tuple[str, str]] = set()
 
     # --- Keys -----------------------------------------------------------------------------
 
-    def stream_key(self, queue: str) -> str:
-        return f"{self.settings.key_prefix}:{{{queue}}}"
+    def stream_key(self, queue: str, priority: Priority = "normal") -> str:
+        base = f"{self.settings.key_prefix}:{{{queue}}}"
+        return base if priority == "normal" else f"{base}:{priority}"
 
     def malformed_key(self, queue: str) -> str:
         return f"{self.settings.key_prefix}:{{{queue}}}:malformed"
 
     # --- Setup ----------------------------------------------------------------------------
 
-    async def ensure_group(self, queue: str) -> None:
+    async def ensure_group(self, queue: str, priority: Priority = "normal") -> None:
         """Create the stream and its consumer group if missing (idempotent).
 
         The group starts at id 0, not ``$``: messages published before the
         group existed are still delivered rather than silently skipped.
         """
-        if queue in self._groups_ready:
+        if (queue, priority) in self._groups_ready:
             return
         try:
-            await self.redis.xgroup_create(self.stream_key(queue), self.group, id="0", mkstream=True)
+            await self.redis.xgroup_create(self.stream_key(queue, priority), self.group, id="0", mkstream=True)
         except ResponseError as exc:
             if "BUSYGROUP" not in str(exc):
                 raise
-        self._groups_ready.add(queue)
+        self._groups_ready.add((queue, priority))
+
+    async def ensure_groups(self, queue: str) -> None:
+        for priority in PRIORITIES:
+            await self.ensure_group(queue, priority)
 
     # --- Producing ------------------------------------------------------------------------
 
     async def publish(self, message: Message) -> str:
-        """Append ``message`` to its queue. Returns the stream id. Raises QueueFull or MessageTooLarge."""
+        """Append ``message`` to its queue's lane for its priority. Returns the stream id.
+
+        Raises QueueFull or MessageTooLarge. The length limit applies per lane.
+        """
         fields = encode(message, self.settings.max_message_bytes)
-        await self.ensure_group(message.queue)
+        await self.ensure_group(message.queue, message.priority)
         args: list[Any] = [self.settings.max_length]
         for name, value in fields.items():
             args += [name, value]
-        stream_id = await self._publish(keys=[self.stream_key(message.queue)], args=args)
+        stream_id = await self._publish(keys=[self.stream_key(message.queue, message.priority)], args=args)
         if stream_id is None:
             raise QueueFull(message.queue, self.settings.max_length)
         return _str(stream_id)
 
     # --- Consuming ------------------------------------------------------------------------
 
-    @staticmethod
-    def _entries(reply: Any) -> list[Entry]:
+    def _entries(self, queue: str, reply: Any) -> list[Entry]:
         if not reply:
             return []
+        by_key = {self.stream_key(queue, p): p for p in PRIORITIES}
         entries = []
-        for _stream, items in reply:
+        for stream, items in reply:
+            priority = by_key.get(_str(stream), "normal")
             for stream_id, fields in items:
-                entries.append(Entry(_str(stream_id), dict(fields) if fields else None))
-        return entries
+                entries.append(Entry(_str(stream_id), dict(fields) if fields else None, priority))
+        # Highest priority first when one read returned several lanes.
+        return sorted(entries, key=lambda e: PRIORITIES.index(e.priority))
 
-    async def read_new(self, queue: str, consumer: str, *, count: int, block_ms: int | None) -> list[Entry]:
+    async def read_new(
+        self, queue: str, consumer: str, *, count: int, block_ms: int | None, priority: Priority = "normal"
+    ) -> list[Entry]:
         """Messages never delivered to anyone in the group, oldest first (``>``).
 
         Each returned message is now in this consumer's pending list until acknowledged.
         """
         reply = await self.redis.xreadgroup(
-            self.group, consumer, {self.stream_key(queue): ">"}, count=count, block=block_ms
+            self.group, consumer, {self.stream_key(queue, priority): ">"}, count=count, block=_block(block_ms)
         )
-        return self._entries(reply)
+        return self._entries(queue, reply)
 
-    async def read_own_pending(self, queue: str, consumer: str, *, count: int, after: str = "0") -> list[Entry]:
+    async def read_new_any(
+        self, queue: str, consumer: str, priorities: tuple[Priority, ...], *, count: int, block_ms: int | None
+    ) -> list[Entry]:
+        """Wait on several lanes at once; returns whatever arrives first (highest lane first)."""
+        streams = {self.stream_key(queue, p): ">" for p in priorities}
+        reply = await self.redis.xreadgroup(self.group, consumer, streams, count=count, block=_block(block_ms))
+        return self._entries(queue, reply)
+
+    async def read_own_pending(
+        self, queue: str, consumer: str, *, count: int, after: str = "0", priority: Priority = "normal"
+    ) -> list[Entry]:
         """Messages delivered to *this* consumer name but never acknowledged.
 
         Used at startup: a consumer that crashed and restarts under the same
         name picks up what it had been given. Taking over messages from a
         consumer that never comes back (XAUTOCLAIM) is Brick 15.
         """
-        reply = await self.redis.xreadgroup(self.group, consumer, {self.stream_key(queue): after}, count=count)
-        return self._entries(reply)
+        reply = await self.redis.xreadgroup(
+            self.group, consumer, {self.stream_key(queue, priority): after}, count=count
+        )
+        return self._entries(queue, reply)
 
-    async def ack(self, queue: str, stream_id: str) -> bool:
+    async def ack(self, queue: str, stream_id: str, priority: Priority = "normal") -> bool:
         """Acknowledge and delete. False if it wasn't pending (already acknowledged)."""
-        return bool(await self._ack(keys=[self.stream_key(queue)], args=[self.group, stream_id]))
+        return bool(await self._ack(keys=[self.stream_key(queue, priority)], args=[self.group, stream_id]))
 
     async def quarantine(self, queue: str, entry: Entry, *, reason: str, detail: str, consumer: str) -> bool:
         """Move a malformed entry to ``<queue>:malformed``. False if it wasn't pending."""
@@ -220,5 +256,6 @@ class StreamBroker:
         args: list[Any] = [self.group, entry.stream_id, self.settings.malformed_max_length]
         for name, value in record.items():
             args += [name, value]
-        moved = await self._quarantine(keys=[self.stream_key(queue), self.malformed_key(queue)], args=args)
+        keys = [self.stream_key(queue, entry.priority), self.malformed_key(queue)]
+        moved = await self._quarantine(keys=keys, args=args)
         return bool(moved)

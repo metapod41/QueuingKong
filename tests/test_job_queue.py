@@ -15,10 +15,9 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from core.request_context import bind_request_context, current_correlation_id, current_request_id
 from job_queue.broker import QueueFull, StreamBroker
 from job_queue.config import QueueSettings
-from job_queue.consumer import QueueConsumer
+from job_queue.consumer import QueueConsumer, RejectMessage
 from job_queue.inspection import QueueInspector
 from job_queue.messages import ENVELOPE_VERSION, MalformedMessage, Message, MessageTooLarge, decode, encode
-from job_queue.producer import QueueProducer, UnknownQueue
 
 LIMIT = 64 * 1024
 
@@ -39,7 +38,7 @@ def test_messages_round_trip_through_the_wire_format() -> None:
 
 
 def test_unknown_fields_from_newer_producers_are_ignored() -> None:
-    body = json.loads(encode(Message.new("a.b", queue="default"), LIMIT)["body"]) | {"priority": 5}
+    body = json.loads(encode(Message.new("a.b", queue="default"), LIMIT)["body"]) | {"tags": ["future-field"]}
     assert decode(_fields(json.dumps(body)), LIMIT).task == "a.b"
 
 
@@ -128,7 +127,8 @@ async def _publish(broker: StreamBroker, *numbers: int, task: str = "demo.echo",
 
 
 def _consumer(broker: StreamBroker, handler, name: str = "c1", **kwargs) -> QueueConsumer:
-    return QueueConsumer(broker, "default", name, handler, block_ms=10, **kwargs)
+    kwargs.setdefault("block_ms", 10)
+    return QueueConsumer(broker, "default", name, handler, **kwargs)
 
 
 async def test_messages_are_consumed_in_fifo_order_and_removed_once_acknowledged(broker) -> None:
@@ -279,24 +279,17 @@ async def test_the_bound_holds_under_concurrent_producers(make_broker) -> None:
     assert all(isinstance(r, QueueFull) for r in results if isinstance(r, Exception))
 
 
-async def test_jobs_carry_the_submitting_requests_correlation_id(broker) -> None:
-    producer = QueueProducer(broker)
-    with bind_request_context("r" * 32, "checkout-42"):
-        submitted = await producer.submit("default", "demo.echo", {"n": 1}, submitted_by="user-1")
-    assert submitted.message.correlation_id == "checkout-42"
+async def test_messages_are_processed_under_their_correlation_id(broker) -> None:
+    await broker.publish(Message.new("demo.echo", {"n": 1}, queue="default", correlation_id="checkout-42",
+                                     submitted_by="user-1"))
     handler = Recorder()
     consumer = _consumer(broker, handler)
     await consumer.start()
     await consumer.poll_once()
     [(request_id, correlation_id)] = handler.context
     assert correlation_id == "checkout-42"  # logs while processing join the original request's
-    assert request_id and request_id != "r" * 32  # but the processing has its own request id
+    assert request_id and request_id != correlation_id  # but the processing has its own request id
     assert handler.seen[0].submitted_by == "user-1"
-
-
-async def test_producers_only_write_to_configured_queues(broker) -> None:
-    with pytest.raises(UnknownQueue):
-        await QueueProducer(broker).submit("not-configured", "demo.echo")
 
 
 async def test_queues_are_independent(broker) -> None:
@@ -376,3 +369,98 @@ async def test_cancelling_a_task_mid_flight_leaves_the_message_pending(broker) -
         await task
     [pending] = await QueueInspector(broker).pending("default")
     assert pending.consumer == "c1"  # delivered again when c1 restarts
+
+
+# --- Priority lanes (Brick 11) ----------------------------------------------------------------
+
+ALL_LANES = ("high", "normal", "low")
+
+
+async def _publish_lane(broker: StreamBroker, priority: str, *numbers: int) -> None:
+    for n in numbers:
+        await broker.publish(Message.new("demo.echo", {"n": n}, queue="default", priority=priority))
+
+
+async def test_priorities_go_to_separate_lanes_with_a_shared_hash_tag(broker) -> None:
+    keys = [broker.stream_key("default", p) for p in ALL_LANES]
+    assert keys[1] == broker.stream_key("default")  # normal keeps the Brick 10 key
+    assert len(set(keys)) == 3 and all("{default}" in key for key in keys)
+    await _publish_lane(broker, "high", 1)
+    assert await broker.redis.xlen(keys[0]) == 1 and await broker.redis.xlen(keys[1]) == 0
+
+
+async def test_lanes_are_consumed_in_strict_priority_order(broker) -> None:
+    await _publish_lane(broker, "low", 1, 2)
+    await _publish_lane(broker, "normal", 3, 4)
+    await _publish_lane(broker, "high", 5, 6)
+    handler = Recorder()
+    consumer = _consumer(broker, handler, count=1, priorities=("low", "high", "normal"))  # order given doesn't matter
+    await consumer.start()
+    await consumer.poll_once()
+    await _publish_lane(broker, "high", 7)  # arrives mid-way: still goes before normal and low
+    while await consumer.poll_once():
+        pass
+    assert [m.payload["n"] for m in handler.seen] == [5, 6, 7, 3, 4, 1, 2]
+
+
+async def test_an_idle_multi_lane_consumer_wakes_for_any_lane(broker) -> None:
+    handler = Recorder()
+    consumer = _consumer(broker, handler, priorities=ALL_LANES, block_ms=2000)
+    await consumer.start()
+    poll = asyncio.create_task(consumer.poll_once())
+    await asyncio.sleep(0.05)  # it is now blocked on all three lanes
+    await _publish_lane(broker, "low", 9)
+    assert await asyncio.wait_for(poll, 3) == 1
+    assert [m.payload["n"] for m in handler.seen] == [9]
+
+
+async def test_block_zero_means_do_not_wait(broker) -> None:
+    """Redis treats BLOCK 0 as 'forever'; the broker translates it to a non-blocking read."""
+    await broker.ensure_groups("default")
+    assert await asyncio.wait_for(broker.read_new("default", "c1", count=1, block_ms=0), 2) == []
+    assert await asyncio.wait_for(broker.read_new_any("default", "c1", ALL_LANES, count=1, block_ms=0), 2) == []
+
+
+async def test_restart_recovery_covers_every_lane(broker) -> None:
+    await _publish_lane(broker, "high", 1)
+    await _publish_lane(broker, "low", 2)
+    await broker.ensure_groups("default")
+    await broker.read_new("default", "w", count=5, block_ms=None, priority="high")
+    await broker.read_new("default", "w", count=5, block_ms=None, priority="low")
+    handler = Recorder()
+    assert await _consumer(broker, handler, "w", priorities=ALL_LANES).recover_pending() == 2
+    assert [m.payload["n"] for m in handler.seen] == [1, 2]
+    for lane in ALL_LANES:
+        assert await broker.redis.xlen(broker.stream_key("default", lane)) == 0  # acknowledged in its own lane
+
+
+async def test_the_length_limit_applies_per_lane(make_broker) -> None:
+    broker = make_broker(max_length=1)
+    await _publish_lane(broker, "normal", 1)
+    await _publish_lane(broker, "high", 2)  # a full normal lane doesn't block urgent work
+    with pytest.raises(QueueFull):
+        await _publish_lane(broker, "normal", 3)
+
+
+async def test_lane_inspection(broker) -> None:
+    await _publish_lane(broker, "high", 1, 2)
+    inspector = QueueInspector(broker)
+    stats = await inspector.stats("default", "high")
+    assert (stats.priority, stats.length) == ("high", 2)
+    assert (await inspector.stats("default")).length == 0
+    assert [m.message.priority for m in await inspector.peek("default", priority="high")] == ["high", "high"]
+
+
+async def test_a_handler_can_reject_a_message_into_quarantine(broker) -> None:
+    await _publish(broker, 1, 2)
+
+    async def picky(message: Message) -> None:
+        if message.payload["n"] == 1:
+            raise RejectMessage("unknown_job", "no record")
+
+    consumer = _consumer(broker, picky)
+    await consumer.start()
+    await consumer.poll_once()
+    [quarantined] = await QueueInspector(broker).malformed("default")
+    assert (quarantined.reason, quarantined.detail) == ("unknown_job", "no record")
+    assert (await QueueInspector(broker).stats("default")).length == 0

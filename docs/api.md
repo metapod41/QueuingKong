@@ -279,22 +279,39 @@ Each event: `id`, `occurred_at`, `action`, `outcome`, `actor_user_id`, `actor_us
 | `authorization.denied` | An authenticated caller without the role is refused (`403`) on the admin API |
 
 
-### Job queue
+### Jobs
 
 | Method | Path | Auth | Success | Errors |
 |---|---|---|---|---|
-| `POST` | `/queues/{queue}/messages` | any | `202` `{"message_id", "queue", "task", "stream_id", "enqueued_at", "correlation_id"}`: queued, not yet processed | `401`, `404` queue not configured, `413` message too large, `422` invalid name, task or payload, `503` queue full or queue Redis unavailable (`Retry-After: 5`) |
+| `GET` | `/tasks` | any | `200` tasks you may submit: `name`, `description`, `queue`, `priority`, `timeout_seconds`, `roles`, `payload_schema` (JSON Schema) | `401` |
+| `POST` | `/jobs` | any | `202` the job (`status: "pending"`), `Location: /jobs/{id}` | `401`; `403` the task requires a role you lack; `413` too large; `422` unknown task, invalid `priority`, or `Invalid payload for this task` (with field locations, never values); `503` queue full or queue Redis down: the job was recorded as `failed` (`enqueue_failed`), `details` = `{"job_id", "status"}`, `Retry-After: 5` |
+| `GET` | `/jobs/{id}` | any | `200` the job, if you submitted it (admins: any job) | `404` not found *or not yours* (ids can't be probed); `422` not a job id |
+| `GET` | `/jobs` | any | `200` `{"items", "next_before_id"}`: your jobs, newest first. Filters: `status`, `task`; paging: `before_id`, `limit` (1-200, default 50) | `401`, `422` |
 
-Body: `{"task": "emails.send", "payload": {"to": "a@example.com"}}`. `task`: 1-100 of `a-z 0-9 _ .`, starting with a letter. `payload`: a JSON object (default `{}`). The message records the caller's user id and the request's correlation ID.
+Body: `{"task": "demo.echo", "payload": {"text": "hello"}, "priority": "high"}`. `priority` (`high`, `normal`, `low`) defaults to the task's; it selects the lane the job is queued in.
 
-Admin inspection (`admin` role; `404` for queues not in `QUEUE_QUEUES`, `503` if the queue Redis is unreachable):
+A job: `id` (UUIDv7, 32 hex characters, time-ordered), `task`, `queue`, `priority`, `status` (`pending`, `running`, `completed`, `failed`), `payload` (as validated), `result` (the task's return value; `{"_omitted": ...}` if it wasn't JSON-serialisable or exceeded `QUEUE_MAX_RESULT_BYTES`), `error` (`type`, `message`, `traceback`; credentials masked), `attempts` (executions started), `worker`, `submitted_by`, `correlation_id`, `created_at`, `started_at`, `finished_at`, `duration_ms`.
+
+Error `type`s recorded by the engine itself: `enqueue_failed`, `unknown_task` (the worker doesn't have the task), `invalid_payload` (the payload no longer matches the task's model), `TimeoutError` (the task's timeout expired); otherwise the exception class raised by the task.
+
+Admin (`admin` role):
 
 | Method | Path | Response |
 |---|---|---|
-| `GET` | `/admin/queues` | Stats for every configured queue |
-| `GET` | `/admin/queues/{queue}` | `queue`, `length` (waiting + in flight), `waiting`, `pending` (delivered, unacknowledged), `consumers` (`name`, `pending`, `idle_ms`), `oldest_waiting_age_seconds` (consumer lag), `oldest_pending_idle_ms`, `malformed`, `max_length` |
-| `GET` | `/admin/queues/{queue}/messages?count=20` | Oldest messages without consuming them: `stream_id`, `enqueued_at`, `state` (`waiting`/`pending`), `message` (or `null` with `malformed_reason`) |
-| `GET` | `/admin/queues/{queue}/pending?count=50` | `stream_id`, `consumer`, `idle_ms`, `deliveries` |
+| `GET` | `/admin/jobs` | All jobs, newest first. Filters: `status`, `task`, `queue`, `submitted_by`; paging as above |
+| `GET` | `/admin/jobs/stats` | `by_status` (`{"pending": n, ...}`) and `by_task` (`[{task, pending, running, completed, failed}]`) |
+| `GET` | `/admin/jobs/{id}` | Any job |
+
+### Job queue inspection
+
+Admin role; `404` for queues not in `QUEUE_QUEUES`, `503` if the queue Redis is unreachable. Each queue has three lanes; `priority` (`high`, `normal`, `low`; default `normal`) picks one.
+
+| Method | Path | Response |
+|---|---|---|
+| `GET` | `/admin/queues` | Stats for every lane of every configured queue |
+| `GET` | `/admin/queues/{queue}?priority=normal` | `queue`, `priority`, `length` (waiting + in flight), `waiting`, `pending` (delivered, unacknowledged), `consumers` (`name`, `pending`, `idle_ms`), `oldest_waiting_age_seconds` (consumer lag), `oldest_pending_idle_ms`, `malformed`, `max_length` |
+| `GET` | `/admin/queues/{queue}/messages?count=20&priority=normal` | Oldest messages without consuming them: `stream_id`, `enqueued_at`, `state` (`waiting`/`pending`), `message` (or `null` with `malformed_reason`) |
+| `GET` | `/admin/queues/{queue}/pending?count=50&priority=normal` | `stream_id`, `consumer`, `idle_ms`, `deliveries` |
 | `GET` | `/admin/queues/{queue}/malformed?count=20` | Quarantined entries, newest first: `reason`, `detail`, `original_id`, `consumer`, `quarantined_at`, `raw` (original fields, truncated, credentials masked) |
 
 ## User Service (`:8001`)

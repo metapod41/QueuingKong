@@ -29,6 +29,7 @@ from gateway.auth.sql_repository import SqlApiKeyRepository, SqlUserRepository
 from gateway.config import GatewaySettings
 from gateway.routing.store import InMemoryRouteStore, RouteStore, SqlRouteStore
 from gateway.usage.recorder import InMemoryUsageStore, SqlUsageStore, UsageStore
+from job_queue.store import InMemoryJobStore, JobStore, SqlJobStore
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ class Storage:
     usage: UsageStore
     analytics: AnalyticsStore
     audit: AuditStore
+    jobs: JobStore
     engine: AsyncEngine | None = None
     owns_engine: bool = False
 
@@ -66,7 +68,7 @@ def build_storage(settings: GatewaySettings, engine: AsyncEngine | None = None) 
         usage = InMemoryUsageStore()
         return Storage(
             users, InMemoryApiKeyRepository(), InMemoryRouteStore(), usage,
-            InMemoryAnalytics(usage, users), InMemoryAuditStore(),
+            InMemoryAnalytics(usage, users), InMemoryAuditStore(), InMemoryJobStore(),
         )
     sessions = create_session_factory(engine)
     return Storage(
@@ -76,6 +78,7 @@ def build_storage(settings: GatewaySettings, engine: AsyncEngine | None = None) 
         SqlUsageStore(sessions),
         SqlAnalytics(sessions),
         SqlAuditStore(sessions),
+        SqlJobStore(sessions),
         engine=engine,
         owns_engine=owns_engine,
     )

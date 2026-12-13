@@ -79,6 +79,7 @@ def build_test_gateway(
     database_engine=None,
     queue_settings: QueueSettings | None = None,
     queue_redis_client=None,
+    task_registry=None,
     **overrides,
 ) -> FastAPI:
     return build_gateway(
@@ -90,6 +91,7 @@ def build_test_gateway(
         database_engine=database_engine,
         queue_settings=queue_settings or QueueSettings(_env_file=None),
         queue_redis_client=queue_redis_client or fake_redis(),
+        task_registry=task_registry,
     )
 
 

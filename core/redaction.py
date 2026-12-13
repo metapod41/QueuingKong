@@ -39,9 +39,13 @@ _TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"), REDACTED),
     # QueuingKong API keys: qk_<key id>_<secret>. The key id is not secret and helps debugging.
     (re.compile(r"\bqk_([A-Za-z0-9]+)_[A-Za-z0-9_-]+"), r"qk_\1_" + REDACTED),
-    # Credentials in query strings: ?token=..., &api_key=..., password=...
+    # key=value credentials: ?token=..., &api_key=..., "password=..." (at the start of
+    # the text, or after a delimiter, so "monkey=banana" is left alone)
     (
-        re.compile(r"(?i)([?&;\s](?:access_token|refresh_token|token|api_key|apikey|key|password|secret)=)[^&\s;]+"),
+        re.compile(
+            r"(?i)((?:^|(?<=[?&;\s\"'(,{\[]))"
+            r"(?:access_token|refresh_token|token|api_key|apikey|key|password|secret)=)[^&\s;\"',)}\]]+"
+        ),
         r"\1" + REDACTED,
     ),
     # scheme://user:password@host

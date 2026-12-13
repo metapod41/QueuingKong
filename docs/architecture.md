@@ -784,7 +784,7 @@ Each proxied request (including rejections: 400, 401, 403, 429, 503) becomes one
 The job queue lives in `job_queue/` (not `queue/`, see the naming note below). Brick 10 is its transport layer: how a message gets from a producer to exactly one consumer, and what happens when things go wrong. Task registration, job status, workers, retries, scheduling and crash recovery build on it in Bricks 11-15.
 
 ```
-client --POST /queues/default/messages--> gateway (producer)
+client --POST /jobs--> gateway (producer; Brick 11 adds the job record first)
                                               | XADD (bounded, Lua)
                                               v
                               Redis stream qk:queue:{default}      consumer group "workers"
@@ -844,17 +844,77 @@ Exactly-once processing of arbitrary side effects is not possible with any broke
 
 ### Interfaces
 
-- **HTTP**: `POST /queues/{queue}/messages` (any authenticated caller, `202 Accepted`) and `GET /admin/queues[/{queue}[/messages|/pending|/malformed]]`.
-- **CLI** (`python -m job_queue`): `submit`, `consume` (demo tasks `demo.echo`, `demo.sleep`, `demo.fail`), `stats`, `peek`, `pending`, `malformed`.
-- **Library**: `QueueProducer.submit`, `QueueConsumer(handler).run`, `QueueInspector`.
+- **HTTP**: `GET /admin/queues[/{queue}[/messages|/pending|/malformed]]`. (Brick 10's raw `POST /queues/{queue}/messages` was replaced by the job API in Brick 11.)
+- **CLI** (`python -m job_queue`): `stats`, `peek`, `pending`, `malformed`.
+- **Library**: `StreamBroker`, `QueueConsumer(handler).run`, `QueueInspector`.
 
 Readiness doesn't include the queue's Redis: an outage there degrades submission (503) but the gateway keeps serving everything else.
+
+## Job engine (Brick 11)
+
+Brick 11 turns the message queue into a job engine: named tasks with typed payloads, durable job records with a lifecycle, priority lanes, and an API to submit and follow jobs.
+
+```
+POST /jobs {task, payload, priority?}
+   |  registry: task exists? caller has its roles? payload valid for its Pydantic model?
+   |  1. INSERT jobs (status = pending)                       PostgreSQL: source of truth
+   |  2. XADD qk:queue:{default}[:high|:low]  {job id, ...}   Redis: "this job should run"
+   v
+202 + Location: /jobs/{id}
+
+worker (python -m job_queue worker)
+   reads lanes high -> normal -> low (strict priority)
+   job row?            no  -> quarantine (unknown_job)
+   already finished?   yes -> skip (duplicate delivery), acknowledge
+   task registered, payload valid?  no -> FAILED (unknown_task / invalid_payload)
+   UPDATE ... SET status = running, attempts = attempts + 1 WHERE status IN (pending, running)
+   run the function (async, or sync in a thread) under its timeout
+   UPDATE ... SET status = completed|failed, result|error WHERE status = running
+   XACK + XDEL
+```
+
+### Components
+
+| Module | Role |
+|---|---|
+| `job_queue/registry.py` | `TaskRegistry` and the `@task(name, payload=Model, queue, priority, timeout_seconds, roles)` decorator; `JobContext` passed to tasks that take two arguments |
+| `job_queue/jobs.py` | `JobStatus` and the allowed transitions; `Job`; `JobView` (API shape) |
+| `job_queue/ids.py` | UUIDv7 job ids (time-ordered) |
+| `job_queue/store.py` | `JobStore` (in-memory and PostgreSQL): create, conditional transitions, keyset queries, stats |
+| `job_queue/manager.py` | `QueueManager`: validates, records, picks the lane, publishes; marks jobs `enqueue_failed` when Redis refuses |
+| `job_queue/runner.py` | `JobRunner`: executes jobs through the lifecycle on top of `QueueConsumer` |
+| `job_queue/tasks/demo.py` | Built-in tasks: `demo.echo`, `demo.sleep` (low priority), `demo.fail`, `demo.word_count` (sync) |
+| `gateway/jobs.py` | `/tasks`, `/jobs`, `/admin/jobs` |
+| `jobs` table (migration 0003) | Indexes `(status, id)`, `(submitted_by, id)`, `(task, id)`: ids are time-ordered, so "newest first per filter" is an index range scan |
+
+### Lifecycle and consistency
+
+| From | To | When |
+|---|---|---|
+| (new) | `pending` | Recorded at submission |
+| `pending` | `running` | A worker starts it |
+| `running` | `running` | Redelivered after a worker died mid-task (`attempts` + 1) |
+| `running` | `completed` / `failed` | The task returned / raised or timed out |
+| `pending` | `failed` | Couldn't be queued, or can never run (unknown task, invalid payload) |
+
+- **Conditional transitions.** Every update has `WHERE status IN (allowed sources)` and `RETURNING`; a transition that matches no row changes nothing. Two workers finishing the same job: exactly one wins (tested with concurrent updates on PostgreSQL).
+- **Redelivery is harmless to the record.** A message delivered again after its job finished (crash between the database commit and `XACK`) is recognised and skipped. The task's *external* side effects are another matter: at-least-once delivery still means a task can run twice if a worker dies mid-task, so tasks should be idempotent (Brick 15).
+- **Dual write.** Row first, then message. If publishing fails, the row becomes `failed` (`enqueue_failed`) and the client gets `503` with the job id. A crash between the two writes leaves a `pending` row with no message; an outbox or a reconciler that re-publishes stale pending jobs closes that gap (Brick 15). Publishing first would let a worker see a job before its row exists.
+- **Results** are stored as JSON up to `QUEUE_MAX_RESULT_BYTES`; anything unstorable becomes a `{"_omitted": ...}` note without changing the outcome. Errors keep the type, message and the last 4,000 characters of the traceback, credentials masked.
+
+### Priority-based queue selection
+
+Each queue has three lanes (`qk:queue:{default}:high`, `qk:queue:{default}` and `qk:queue:{default}:low`, one hash tag, so one `XREADGROUP` can wait on all three). The job's priority (the task's default, or the caller's choice) selects the lane. Workers check lanes in strict priority order without waiting, and block on all three only when all are empty. Strict priority can starve the low lane under sustained high-priority load; weighted or aging policies come with scheduling in Brick 14. Length limits apply per lane, so a full normal lane doesn't block urgent jobs.
+
+### Where code runs
+
+Only task *names* travel through Redis. A worker runs only functions its own deployment registered (`QUEUE_TASK_MODULES`), whatever a message says. The gateway imports the same task modules to validate payloads, but never calls the functions. Sync task functions run in a thread (`asyncio.to_thread`) so they can't block the worker's event loop; a timeout stops *waiting* for a thread but can't kill it.
 
 ## Planned evolution
 
 | Brick | Architectural change |
 |---|---|
-| 11–15 | Task registry and job lifecycle, worker processes, retries and dead-letter queue, scheduling, crash recovery, on top of the Brick 10 messaging layer |
+| 12–15 | Worker fleets, retries and dead-letter queue, scheduling, crash recovery, on top of the Brick 10-11 queue and job engine |
 
 ## Naming note: no top-level `queue` package
 

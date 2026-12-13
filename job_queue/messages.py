@@ -23,11 +23,13 @@ import json
 import re
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 ENVELOPE_VERSION = "1"
+Priority = Literal["high", "normal", "low"]
+PRIORITIES: tuple[Priority, ...] = ("high", "normal", "low")  # consumption order
 TASK_NAME = re.compile(r"^[a-z][a-z0-9_.]{0,99}$")  # anchored: pydantic patterns are searches, not full matches
 
 
@@ -45,12 +47,14 @@ class Message(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     id: str = Field(min_length=1, max_length=64)  # the message's own id (stream ids are Redis-assigned)
-    task: str = Field(pattern=TASK_NAME.pattern)  # what to do; the task registry arrives in Brick 11
+    task: str = Field(pattern=TASK_NAME.pattern)  # a name in the task registry (Brick 11)
     payload: dict[str, Any] = Field(default_factory=dict)
     queue: str
     created_at: datetime
     correlation_id: str | None = None  # links the job to the request that created it (Brick 9)
     submitted_by: str | None = None  # user id of the submitter, if any
+    # Added in Brick 11 with a default, so version 1 envelopes without it stay valid.
+    priority: Priority = "normal"
 
     @classmethod
     def new(
@@ -61,10 +65,13 @@ class Message(BaseModel):
         queue: str,
         correlation_id: str | None = None,
         submitted_by: str | None = None,
+        priority: Priority = "normal",
+        message_id: str | None = None,
     ) -> "Message":
         return cls(
-            id=uuid.uuid4().hex, task=task, payload=payload or {}, queue=queue,
+            id=message_id or uuid.uuid4().hex, task=task, payload=payload or {}, queue=queue,
             created_at=datetime.now(UTC), correlation_id=correlation_id, submitted_by=submitted_by,
+            priority=priority,
         )
 
 

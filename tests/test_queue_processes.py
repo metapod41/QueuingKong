@@ -1,12 +1,12 @@
-"""Producer and consumer as separate processes over a real Redis (Brick 10).
+"""Gateway and worker as separate processes, sharing PostgreSQL and Redis (Bricks 10-11).
 
-The gateway process accepts a submission over HTTP; a separate
-``python -m job_queue consume`` process receives it from Redis, logs it with
-the submitting request's correlation ID, quarantines a malformed entry, and
-leaves a failing task pending, which a restarted consumer (same name) then
-receives again.
+The gateway process records and queues jobs submitted over HTTP; a separate
+``python -m job_queue worker`` process runs them by priority, records each
+outcome in PostgreSQL, and quarantines a message that has no job record. The
+gateway then reports the results it never ran itself.
 """
 
+import asyncio
 import json
 import os
 import subprocess
@@ -18,27 +18,28 @@ import httpx
 import pytest
 import redis as sync_redis
 
-from conftest import REAL_REDIS, REAL_REDIS_URL
+from conftest import POSTGRES, REAL_REDIS, REAL_REDIS_URL, _ensure_postgres_test_database
 from test_processes import PROJECT_ROOT, _free_port, _wait_for_health
 
-pytestmark = [pytest.mark.integration, pytest.mark.redis]
+pytestmark = [pytest.mark.integration, pytest.mark.redis, pytest.mark.postgres]
 
 
-def _run_consumer(env: dict, log: Path, max_messages: int) -> list[dict]:
-    with log.open("w") as out:
-        result = subprocess.run(
-            [sys.executable, "-m", "job_queue", "--log-format", "json", "consume", "default",
-             "--name", "it-worker", "--max", str(max_messages)],
-            cwd=PROJECT_ROOT, env=env, stdout=out, stderr=subprocess.STDOUT, timeout=60,
-        )
-    lines = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
-    assert result.returncode == 0, log.read_text()
-    return lines
+async def _fresh_schema() -> str:
+    from database.engine import create_database_engine
+    from database.migrate import downgrade, upgrade
+
+    url = await _ensure_postgres_test_database()
+    engine = create_database_engine(url)
+    await downgrade(engine)
+    await upgrade(engine)
+    await engine.dispose()
+    return url
 
 
-def test_gateway_produces_and_a_separate_process_consumes(tmp_path: Path) -> None:
-    if not REAL_REDIS:
-        pytest.skip(f"no Redis at {REAL_REDIS_URL}")
+def test_gateway_queues_jobs_and_a_separate_worker_runs_them(tmp_path: Path) -> None:
+    if not (REAL_REDIS and POSTGRES):
+        pytest.skip("needs a real Redis and PostgreSQL")
+    database_url = asyncio.run(_fresh_schema())
     prefix = f"qkit:{uuid.uuid4().hex[:8]}"
     port = _free_port()
     env = os.environ | {
@@ -46,9 +47,9 @@ def test_gateway_produces_and_a_separate_process_consumes(tmp_path: Path) -> Non
         "GATEWAY_JWT_SECRET_KEY": "integration-test-signing-key-0123456789",
         "GATEWAY_BOOTSTRAP_ADMIN_USERNAME": "root", "GATEWAY_BOOTSTRAP_ADMIN_PASSWORD": "integration-pass-01",
         "GATEWAY_REDIS_URL": REAL_REDIS_URL, "GATEWAY_HEALTH_CHECK_ENABLED": "false",
+        "GATEWAY_DATABASE_URL": database_url, "QUEUE_DATABASE_URL": database_url,
         "QUEUE_REDIS_URL": REAL_REDIS_URL, "QUEUE_KEY_PREFIX": prefix, "QUEUE_READ_BLOCK_MS": "200",
     }
-    env.pop("GATEWAY_DATABASE_URL", None)
     gateway_log = tmp_path / "gateway.log"
     with gateway_log.open("w") as out:
         gateway = subprocess.Popen([sys.executable, "-m", "gateway.main"], cwd=PROJECT_ROOT, env=env,
@@ -60,31 +61,47 @@ def test_gateway_produces_and_a_separate_process_consumes(tmp_path: Path) -> Non
         token = httpx.post(f"{base}/auth/token", json={"username": "root", "password": "integration-pass-01"}).json()
         auth = {"Authorization": f"Bearer {token['access_token']}"}
 
-        def submit(task: str, payload: dict) -> httpx.Response:
-            return httpx.post(f"{base}/queues/default/messages", json={"task": task, "payload": payload},
-                              headers=auth | {"X-Correlation-ID": "proc-1"})
+        def submit(task: str, payload: dict, priority: str | None = None) -> dict:
+            body = {"task": task, "payload": payload} | ({"priority": priority} if priority else {})
+            response = httpx.post(f"{base}/jobs", json=body, headers=auth | {"X-Correlation-ID": "proc-1"})
+            assert response.status_code == 202, response.text
+            return response.json()
 
         echo = submit("demo.echo", {"text": "hello from the gateway"})
-        assert echo.status_code == 202, echo.text
-        redis.xadd(f"{prefix}:{{default}}", {"v": "1", "body": "{broken"})  # a misbehaving producer
-        assert submit("demo.fail", {}).status_code == 202
+        failing = submit("demo.fail", {"message": "boom"})
+        urgent = submit("demo.word_count", {"text": "to be or not to be"}, priority="high")
+        # A message no job record backs (a misbehaving producer): quarantined, not run.
+        redis.xadd(f"{prefix}:{{default}}", {"v": "1", "body": json.dumps({
+            "id": uuid.uuid4().hex, "task": "demo.echo", "payload": {"text": "x"}, "queue": "default",
+            "created_at": "2026-12-13T10:00:00Z"})})
 
-        lines = _run_consumer(env, tmp_path / "consumer-1.log", max_messages=3)
-        [echoed] = [line for line in lines if line["message"].startswith("demo.echo")]
-        assert "hello from the gateway" in echoed["message"]
-        assert echoed["correlation_id"] == "proc-1"  # the gateway request and the job share a trace
-        assert any("Quarantined malformed message" in line["message"] for line in lines)
-        [failed] = [line for line in lines if "left pending" in line["message"]]
-        assert "demo.fail always fails" in failed["exception"]
+        worker_log = tmp_path / "worker.log"
+        with worker_log.open("w") as out:
+            result = subprocess.run(
+                [sys.executable, "-m", "job_queue", "--log-format", "json", "worker", "--name", "it-worker",
+                 "--max", "4"],
+                cwd=PROJECT_ROOT, env=env, stdout=out, stderr=subprocess.STDOUT, timeout=60,
+            )
+        assert result.returncode == 0, worker_log.read_text()
 
-        stats = httpx.get(f"{base}/admin/queues/default", headers=auth).json()
-        assert (stats["length"], stats["pending"], stats["malformed"]) == (1, 1, 1)
+        def job(job_id: str) -> dict:
+            return httpx.get(f"{base}/jobs/{job_id}", headers=auth).json()
 
-        # Restarting under the same name redelivers the unacknowledged message.
-        lines = _run_consumer(env, tmp_path / "consumer-2.log", max_messages=1)
-        assert any("Recovered" in line["message"] or "left pending" in line["message"] for line in lines)
-        [pending] = httpx.get(f"{base}/admin/queues/default/pending", headers=auth).json()
-        assert (pending["consumer"], pending["deliveries"]) == ("it-worker", 2)
+        done, failed, counted = job(echo["id"]), job(failing["id"]), job(urgent["id"])
+        assert (done["status"], done["result"], done["worker"]) == ("completed", {"echo": "hello from the gateway"},
+                                                                    "it-worker")
+        assert (failed["status"], failed["error"]["message"]) == ("failed", "boom")
+        assert counted["status"] == "completed" and counted["result"]["words"] == 6
+        assert counted["started_at"] < done["started_at"]  # the high-priority job ran first
+
+        lines = [json.loads(line) for line in worker_log.read_text().splitlines() if line.startswith("{")]
+        [echoed] = [line for line in lines if line["message"].startswith("demo.echo:")]
+        assert echoed["correlation_id"] == "proc-1"  # the HTTP request and the job share a trace
+
+        stats = httpx.get(f"{base}/admin/jobs/stats", headers=auth).json()
+        assert stats["by_status"] == {"pending": 0, "running": 0, "completed": 2, "failed": 1}
+        [malformed] = httpx.get(f"{base}/admin/queues/default/malformed", headers=auth).json()
+        assert malformed["reason"] == "unknown_job"
     finally:
         gateway.terminate()
         gateway.wait(10)

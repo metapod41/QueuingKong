@@ -7,7 +7,7 @@ duplicating configuration.
 
 import re
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from core.config import ENV_FILE
@@ -41,6 +41,16 @@ class QueueSettings(BaseSettings):
     redis_socket_timeout_seconds: float = Field(default=1.0, gt=0, le=60)
     redis_connect_timeout_seconds: float = Field(default=1.0, gt=0, le=60)
 
+    # Job engine (Brick 11).
+    # Modules imported at startup; each registers its tasks. Configuration only.
+    task_modules: list[str] = Field(default_factory=lambda: ["job_queue.tasks.demo"])
+    # Job records for worker processes and the CLI: the same database as
+    # GATEWAY_DATABASE_URL (the gateway itself uses its own engine for it).
+    # Job commands refuse to run without it.
+    database_url: SecretStr | None = None
+    default_task_timeout_seconds: float = Field(default=300.0, gt=0, le=86_400)
+    max_result_bytes: int = Field(default=64 * 1024, ge=256, le=4 * 1024 * 1024)
+
     @field_validator("queues")
     @classmethod
     def _valid_names(cls, names: list[str]) -> list[str]:
@@ -50,3 +60,8 @@ class QueueSettings(BaseSettings):
         if len(set(names)) != len(names):
             raise ValueError("queue names must be unique")
         return names
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _blank_is_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value

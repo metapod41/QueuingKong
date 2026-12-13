@@ -263,6 +263,10 @@ def test_json_formatter_never_fails_on_odd_extras() -> None:
         ("postgresql+asyncpg://queuingkong:dev-only-password@db:5432/qk", "dev-only-password"),
         ("X-API-Key: qk_ab12cd34_verysecretpart", "verysecretpart"),
         ("Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        # Found in Brick 11: no delimiter before the key (start of text, inside quotes or brackets)
+        ("token=topsecret went wrong", "topsecret"),
+        ('raise ValueError("password=hunter2")', "hunter2"),
+        ("config {secret=s3cr3t, debug}", "s3cr3t"),
     ],
 )
 def test_secrets_are_removed_from_text(text, secret) -> None:

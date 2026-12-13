@@ -31,12 +31,14 @@ from gateway.analytics.routes import admin_router as analytics_router
 from gateway.analytics.routes import self_router as my_usage_router
 from gateway.audit.log import AuditLog
 from gateway.audit.routes import router as audit_router
+from gateway.jobs import admin_router as admin_jobs_router
+from gateway.jobs import router as jobs_router
 from gateway.queues import admin_router as admin_queues_router
-from gateway.queues import router as queues_router
 from job_queue.broker import StreamBroker, create_queue_redis
 from job_queue.config import QueueSettings
 from job_queue.inspection import QueueInspector
-from job_queue.producer import QueueProducer
+from job_queue.manager import QueueManager
+from job_queue.registry import TaskRegistry, default_registry, load_task_modules
 from gateway.abuse.hooks import register_abuse_hooks
 from gateway.caching.cache import ResponseCache
 from gateway.concurrency.limiter import ConcurrencyLimiter, register_concurrency_handlers
@@ -148,6 +150,7 @@ def build_app(
     database_engine: AsyncEngine | None = None,
     queue_settings: QueueSettings | None = None,
     queue_redis_client: Redis | None = None,
+    task_registry: TaskRegistry | None = None,
 ) -> FastAPI:
     """Build the gateway.
 
@@ -155,7 +158,8 @@ def build_app(
     apps or mocks; ``password_hasher`` allows cheap Argon2 parameters;
     ``redis_client`` and ``clock`` allow a fake Redis and controllable time;
     ``database_engine`` injects a database (otherwise GATEWAY_DATABASE_URL decides);
-    ``queue_settings`` and ``queue_redis_client`` do the same for the job queue.
+    ``queue_settings`` and ``queue_redis_client`` do the same for the job queue,
+    and ``task_registry`` replaces the registry loaded from QUEUE_TASK_MODULES.
     """
     settings = settings or get_settings()
     # Build the shared TLS context now, before any event loop runs: it parses the
@@ -188,6 +192,9 @@ def build_app(
     owns_queue_redis = queue_redis_client is None
     queue_redis = queue_redis_client or create_queue_redis(queue_settings)
     queue_broker = StreamBroker(queue_redis, queue_settings)
+    if task_registry is None:
+        load_task_modules(queue_settings.task_modules)  # the gateway validates payloads with them
+        task_registry = default_registry
     monotonic = clock or time.monotonic
     resilience = ResilienceRegistry(
         breakers_enabled=settings.circuit_breakers_enabled,
@@ -331,7 +338,7 @@ def build_app(
         description="Central entry point for QueuingKong backend services.",
         routers=[
             router, auth_router, my_usage_router, admin_users_router, admin_router, traffic_admin_router,
-            analytics_router, audit_router, queues_router, admin_queues_router,
+            analytics_router, audit_router, jobs_router, admin_jobs_router, admin_queues_router,
         ],
         readiness_checks=readiness or None,
         resources=resources,
@@ -355,7 +362,7 @@ def build_app(
     app.state.registry_sync = registry_sync
     app.state.usage = usage
     app.state.analytics = storage.analytics
-    app.state.queue_producer = QueueProducer(queue_broker)
+    app.state.jobs = QueueManager(queue_broker, storage.jobs, task_registry)
     app.state.queue_inspector = QueueInspector(queue_broker)
     app.state.audit = AuditLog(
         storage.audit,

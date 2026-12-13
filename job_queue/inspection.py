@@ -13,7 +13,7 @@ from redis.exceptions import ResponseError
 
 from core.redaction import redact_text
 from job_queue.broker import Entry, StreamBroker, _str, stream_id_parts, stream_id_time
-from job_queue.messages import MalformedMessage, Message, decode
+from job_queue.messages import MalformedMessage, Message, Priority, decode
 
 RAW_PREVIEW_CHARS = 1000
 
@@ -26,6 +26,7 @@ class ConsumerInfo(BaseModel):
 
 class QueueStats(BaseModel):
     queue: str
+    priority: str  # the lane (high, normal, low)
     length: int  # waiting + in flight (acknowledged messages are deleted)
     waiting: int  # not yet delivered to any consumer
     pending: int  # delivered, not yet acknowledged
@@ -70,9 +71,9 @@ class QueueInspector:
         self.broker = broker
         self.redis = broker.redis
 
-    async def _group(self, queue: str) -> dict[str, Any] | None:
+    async def _group(self, queue: str, priority: Priority = "normal") -> dict[str, Any] | None:
         try:
-            groups = await self.redis.xinfo_groups(self.broker.stream_key(queue))
+            groups = await self.redis.xinfo_groups(self.broker.stream_key(queue, priority))
         except ResponseError:  # no such stream yet
             return None
         for group in groups:
@@ -80,11 +81,11 @@ class QueueInspector:
                 return group
         return None
 
-    async def stats(self, queue: str) -> QueueStats:
-        key = self.broker.stream_key(queue)
+    async def stats(self, queue: str, priority: Priority = "normal") -> QueueStats:
+        key = self.broker.stream_key(queue, priority)
         length = await self.redis.xlen(key)
         malformed = await self.redis.xlen(self.broker.malformed_key(queue))
-        group = await self._group(queue)
+        group = await self._group(queue, priority)
         pending, consumers, oldest_waiting, oldest_idle = 0, [], None, None
         if group is not None:
             pending = int(group.get("pending") or 0)
@@ -104,16 +105,16 @@ class QueueInspector:
                 oldest = await self.redis.xpending_range(key, self.broker.group, min="-", max="+", count=pending)
                 oldest_idle = max(int(p["time_since_delivered"]) for p in oldest) if oldest else None
         return QueueStats(
-            queue=queue, length=length, waiting=max(length - pending, 0), pending=pending, consumers=consumers,
+            queue=queue, priority=priority, length=length, waiting=max(length - pending, 0), pending=pending, consumers=consumers,
             oldest_waiting_age_seconds=oldest_waiting, oldest_pending_idle_ms=oldest_idle, malformed=malformed,
             max_length=self.broker.settings.max_length,
         )
 
-    async def pending(self, queue: str, count: int = 50) -> list[PendingMessage]:
-        if await self._group(queue) is None:
+    async def pending(self, queue: str, count: int = 50, priority: Priority = "normal") -> list[PendingMessage]:
+        if await self._group(queue, priority) is None:
             return []
         rows = await self.redis.xpending_range(
-            self.broker.stream_key(queue), self.broker.group, min="-", max="+", count=count
+            self.broker.stream_key(queue, priority), self.broker.group, min="-", max="+", count=count
         )
         return [
             PendingMessage(
@@ -123,14 +124,14 @@ class QueueInspector:
             for r in rows
         ]
 
-    async def peek(self, queue: str, count: int = 20) -> list[QueuedMessage]:
-        """The oldest messages in the queue (waiting or in flight), without consuming them."""
-        group = await self._group(queue)
+    async def peek(self, queue: str, count: int = 20, priority: Priority = "normal") -> list[QueuedMessage]:
+        """The oldest messages in one lane (waiting or in flight), without consuming them."""
+        group = await self._group(queue, priority)
         last_delivered = _str(group.get("last-delivered-id") or "0-0") if group else "0-0"
-        rows = await self.redis.xrange(self.broker.stream_key(queue), count=count)
+        rows = await self.redis.xrange(self.broker.stream_key(queue, priority), count=count)
         result = []
         for stream_id, fields in rows:
-            entry = Entry(_str(stream_id), dict(fields) if fields else None)
+            entry = Entry(_str(stream_id), dict(fields) if fields else None, priority)
             message, reason = None, None
             try:
                 message = decode(entry.fields, self.broker.settings.max_message_bytes)
