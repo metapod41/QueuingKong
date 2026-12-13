@@ -15,6 +15,7 @@ One PDF per brick, covering the concepts it introduced, its architecture decisio
 | 9. API analytics and logging | [brick-09-analytics-logging.pdf](brick-09-analytics-logging.pdf) |
 | 10. Message queues and producer-consumer architecture | [brick-10-message-queues.pdf](brick-10-message-queues.pdf) |
 | 11. Custom job queue engine | [brick-11-job-engine.pdf](brick-11-job-engine.pdf) |
+| 12. Distributed worker architecture | [brick-12-distributed-workers.pdf](brick-12-distributed-workers.pdf) |
 
 ## Editing
 

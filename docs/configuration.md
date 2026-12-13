@@ -156,6 +156,11 @@ Read by the gateway (the producer) and by every consumer process, so they always
 | `QUEUE_DATABASE_URL` | unset | Database holding job records, for workers and the CLI: the same database as `GATEWAY_DATABASE_URL` (the gateway itself uses its own setting). Job commands refuse to run without it. |
 | `QUEUE_DEFAULT_TASK_TIMEOUT_SECONDS` | `300` | Timeout for tasks that don't set `timeout_seconds`. |
 | `QUEUE_MAX_RESULT_BYTES` | `65536` | Largest stored task result (JSON). Larger results are replaced by a note; the job still completes. |
+| `QUEUE_WORKER_CONCURRENCY` | `4` (1–1000) | Jobs one worker process runs at once (overridden by `worker --concurrency`). |
+| `QUEUE_WORKER_HEARTBEAT_SECONDS` | `5` | How often a worker renews its name lock, publishes its status and checks for commands. Also the delay before a command applies. |
+| `QUEUE_WORKER_STALE_AFTER_SECONDS` | `15` | A worker silent for this long is reported `stale`, and its name may be taken by a replacement. Must exceed the heartbeat interval. |
+| `QUEUE_WORKER_RECORD_TTL_SECONDS` | `300` | A silent worker's record disappears this long after its last heartbeat. At least the stale threshold. |
+| `QUEUE_WORKER_SHUTDOWN_TIMEOUT_SECONDS` | `30` | On shutdown, running jobs get this long to finish before being cancelled (they then run again later). |
 
 ## Redis settings
 

@@ -276,6 +276,7 @@ Each event: `id`, `occurred_at`, `action`, `outcome`, `actor_user_id`, `actor_us
 | `user.create`, `user.update` | An admin creates a user or changes roles or the disabled flag |
 | `service.create`, `service.replace`, `service.delete` | The service registry changes (with the new definition) |
 | `cache.invalidate`, `block.remove`, `circuit.reset` | Traffic administration |
+| `worker.pause`, `worker.resume`, `worker.drain`, `worker.remove` | Worker management |
 | `authorization.denied` | An authenticated caller without the role is refused (`403`) on the admin API |
 
 
@@ -301,6 +302,18 @@ Admin (`admin` role):
 | `GET` | `/admin/jobs` | All jobs, newest first. Filters: `status`, `task`, `queue`, `submitted_by`; paging as above |
 | `GET` | `/admin/jobs/stats` | `by_status` (`{"pending": n, ...}`) and `by_task` (`[{task, pending, running, completed, failed}]`) |
 | `GET` | `/admin/jobs/{id}` | Any job |
+
+
+### Admin: workers
+
+Requires the `admin` role; `503` if the queue's Redis is unreachable.
+
+| Method | Path | Success | Errors |
+|---|---|---|---|
+| `GET` | `/admin/workers` | `200` registered workers: `id`, `hostname`, `pid`, `queue`, `priorities`, `concurrency`, `state` (`starting`, `running`, `paused`, `draining`), `active`, `active_jobs`, `completed`, `failed`, `started_at`, `last_heartbeat`, `version`, `health` (`healthy`/`stale`), `heartbeat_age_seconds` | |
+| `GET` | `/admin/workers/{id}` | `200` one worker | `404`, `422` invalid id |
+| `POST` | `/admin/workers/{id}/{command}` | `202` `{"worker", "command", "applies_within_seconds"}`. `command`: `pause` (stop claiming jobs), `resume`, `drain` (finish running jobs, then exit). Applied on the worker's next heartbeat. | `404`, `409` the worker is stale, `422` unknown command |
+| `DELETE` | `/admin/workers/{id}` | `204` forgets a stale worker's record | `404`, `409` the worker is alive (drain it instead) |
 
 ### Job queue inspection
 

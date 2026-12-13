@@ -106,37 +106,37 @@ class QueueConsumer:
                 if not entries:
                     break
                 for entry in entries:
-                    await self._process(entry)
+                    await self.process(entry)
                     handled += 1
                 after = entries[-1].stream_id  # failed ones stay pending; don't loop on them
                 self.stats.recovered += len(entries)
         return handled
 
-    async def poll_once(self, block_ms: int | None = None) -> int:
-        """Read up to ``count`` new messages (waiting up to ``block_ms``) and process them.
+    async def fetch(self, count: int | None = None, block_ms: int | None = None) -> list[Entry]:
+        """Claim up to ``count`` new messages for this consumer (waiting up to ``block_ms``).
 
         Strict priority: the first non-empty lane, checked highest first
-        without waiting; if all are empty, block on all of them together.
+        without waiting; if all are empty, block on all of them together
+        (and take one message). Every returned entry is now pending for this
+        consumer and must be processed.
         """
+        count = count or self.count
         block = self.block_ms if block_ms is None else block_ms
-        entries: list[Entry] = []
         if len(self.priorities) == 1:
-            entries = await self.broker.read_new(
-                self.queue, self.name, count=self.count, block_ms=block, priority=self.priorities[0]
+            return await self.broker.read_new(
+                self.queue, self.name, count=count, block_ms=block, priority=self.priorities[0]
             )
-        else:
-            for priority in self.priorities:
-                entries = await self.broker.read_new(
-                    self.queue, self.name, count=self.count, block_ms=None, priority=priority
-                )
-                if entries:
-                    break
-            else:
-                entries = await self.broker.read_new_any(
-                    self.queue, self.name, self.priorities, count=1, block_ms=block
-                )
+        for priority in self.priorities:
+            entries = await self.broker.read_new(self.queue, self.name, count=count, block_ms=None, priority=priority)
+            if entries:
+                return entries
+        return await self.broker.read_new_any(self.queue, self.name, self.priorities, count=1, block_ms=block)
+
+    async def poll_once(self, block_ms: int | None = None) -> int:
+        """Fetch new messages and process them one after another. Returns how many."""
+        entries = await self.fetch(block_ms=block_ms)
         for entry in entries:
-            await self._process(entry)
+            await self.process(entry)
         return len(entries)
 
     async def run(self, stop: asyncio.Event | None = None) -> None:
@@ -155,7 +155,8 @@ class QueueConsumer:
                 logger.warning("Queue read failed (%s); retrying in %.1fs", type(exc).__name__, self.error_backoff)
                 await asyncio.sleep(self.error_backoff)
 
-    async def _process(self, entry: Entry) -> None:
+    async def process(self, entry: Entry) -> None:
+        """Decode, handle and acknowledge (or quarantine) one entry."""
         if entry.fields is None:
             # Deleted while pending (e.g. by an operator): nothing to run; clear it.
             await self.broker.ack(self.queue, entry.stream_id, entry.priority)

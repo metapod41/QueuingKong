@@ -1,9 +1,13 @@
-"""Gateway and worker as separate processes, sharing PostgreSQL and Redis (Bricks 10-11).
+"""Gateway and a worker fleet as separate processes over PostgreSQL and Redis (Bricks 10-12).
 
-The gateway process records and queues jobs submitted over HTTP; a separate
-``python -m job_queue worker`` process runs them by priority, records each
-outcome in PostgreSQL, and quarantines a message that has no job record. The
-gateway then reports the results it never ran itself.
+* The gateway process records and queues jobs submitted over HTTP.
+* A supervisor runs two worker processes (``--processes 2``), and a third,
+  independent worker runs on its own: three workers share one queue.
+* Every job runs exactly once, outcomes are recorded in PostgreSQL, a message
+  without a job record is quarantined, and logs keep the request's
+  correlation ID.
+* A worker killed with no chance to clean up turns "stale" in the management
+  API; the supervisor's workers are drained through the API and it exits cleanly.
 """
 
 import asyncio
@@ -11,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -36,7 +41,17 @@ async def _fresh_schema() -> str:
     return url
 
 
-def test_gateway_queues_jobs_and_a_separate_worker_runs_them(tmp_path: Path) -> None:
+def _wait(condition, timeout: float, what: str):  # noqa: ANN001, ANN202
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = condition()
+        if value:
+            return value
+        time.sleep(0.25)
+    pytest.fail(f"timed out waiting for {what}")
+
+
+def test_a_worker_fleet_shares_the_queue(tmp_path: Path) -> None:
     if not (REAL_REDIS and POSTGRES):
         pytest.skip("needs a real Redis and PostgreSQL")
     database_url = asyncio.run(_fresh_schema())
@@ -49,11 +64,20 @@ def test_gateway_queues_jobs_and_a_separate_worker_runs_them(tmp_path: Path) -> 
         "GATEWAY_REDIS_URL": REAL_REDIS_URL, "GATEWAY_HEALTH_CHECK_ENABLED": "false",
         "GATEWAY_DATABASE_URL": database_url, "QUEUE_DATABASE_URL": database_url,
         "QUEUE_REDIS_URL": REAL_REDIS_URL, "QUEUE_KEY_PREFIX": prefix, "QUEUE_READ_BLOCK_MS": "200",
+        "QUEUE_WORKER_HEARTBEAT_SECONDS": "0.5", "QUEUE_WORKER_STALE_AFTER_SECONDS": "2",
+        "QUEUE_WORKER_RECORD_TTL_SECONDS": "60", "QUEUE_WORKER_SHUTDOWN_TIMEOUT_SECONDS": "5",
     }
-    gateway_log = tmp_path / "gateway.log"
-    with gateway_log.open("w") as out:
-        gateway = subprocess.Popen([sys.executable, "-m", "gateway.main"], cwd=PROJECT_ROOT, env=env,
-                                   stdout=out, stderr=subprocess.STDOUT)
+    processes: list[subprocess.Popen] = []
+
+    def start(name: str, *args: str) -> tuple[subprocess.Popen, Path]:
+        log = tmp_path / f"{name}.log"
+        with log.open("w") as out:
+            process = subprocess.Popen([sys.executable, *args], cwd=PROJECT_ROOT, env=env, stdout=out,
+                                       stderr=subprocess.STDOUT)
+        processes.append(process)
+        return process, log
+
+    gateway, gateway_log = start("gateway", "-m", "gateway.main")
     redis = sync_redis.Redis.from_url(REAL_REDIS_URL)
     try:
         base = f"http://127.0.0.1:{port}"
@@ -61,50 +85,75 @@ def test_gateway_queues_jobs_and_a_separate_worker_runs_them(tmp_path: Path) -> 
         token = httpx.post(f"{base}/auth/token", json={"username": "root", "password": "integration-pass-01"}).json()
         auth = {"Authorization": f"Bearer {token['access_token']}"}
 
-        def submit(task: str, payload: dict, priority: str | None = None) -> dict:
+        def api(method: str, path: str, **kwargs) -> httpx.Response:
+            return httpx.request(method, f"{base}{path}", headers=auth | kwargs.pop("headers", {}), **kwargs)
+
+        def submit(task: str, payload: dict, priority: str | None = None) -> str:
             body = {"task": task, "payload": payload} | ({"priority": priority} if priority else {})
-            response = httpx.post(f"{base}/jobs", json=body, headers=auth | {"X-Correlation-ID": "proc-1"})
+            response = api("POST", "/jobs", json=body, headers={"X-Correlation-ID": "proc-1"})
             assert response.status_code == 202, response.text
-            return response.json()
+            return response.json()["id"]
+
+        logs = "--log-format", "json"
+        supervisor, supervisor_log = start("supervisor", "-m", "job_queue", *logs, "worker", "--name", "fleet",
+                                           "--processes", "2", "--concurrency", "3")
+        solo, solo_log = start("solo", "-m", "job_queue", *logs, "worker", "--name", "solo", "--concurrency", "2")
+        workers = _wait(lambda: (lambda w: w if len(w) == 3 else None)(api("GET", "/admin/workers").json()),
+                        30, "three registered workers")
+        assert {(w["id"], w["health"], w["concurrency"]) for w in workers} == {
+            ("fleet-1", "healthy", 3), ("fleet-2", "healthy", 3), ("solo", "healthy", 2)}
 
         echo = submit("demo.echo", {"text": "hello from the gateway"})
         failing = submit("demo.fail", {"message": "boom"})
-        urgent = submit("demo.word_count", {"text": "to be or not to be"}, priority="high")
-        # A message no job record backs (a misbehaving producer): quarantined, not run.
+        counted = submit("demo.word_count", {"text": "to be or not to be"}, priority="high")
+        # 8 slots in total; 24 half-second jobs keep all of them busy for a while.
+        sleepers = [submit("demo.sleep", {"seconds": 0.5}) for _ in range(24)]
         redis.xadd(f"{prefix}:{{default}}", {"v": "1", "body": json.dumps({
             "id": uuid.uuid4().hex, "task": "demo.echo", "payload": {"text": "x"}, "queue": "default",
             "created_at": "2026-12-13T10:00:00Z"})})
 
-        worker_log = tmp_path / "worker.log"
-        with worker_log.open("w") as out:
-            result = subprocess.run(
-                [sys.executable, "-m", "job_queue", "--log-format", "json", "worker", "--name", "it-worker",
-                 "--max", "4"],
-                cwd=PROJECT_ROOT, env=env, stdout=out, stderr=subprocess.STDOUT, timeout=60,
-            )
-        assert result.returncode == 0, worker_log.read_text()
+        def all_finished() -> dict | None:
+            stats = api("GET", "/admin/jobs/stats").json()["by_status"]
+            return stats if stats["completed"] + stats["failed"] == 27 else None
 
-        def job(job_id: str) -> dict:
-            return httpx.get(f"{base}/jobs/{job_id}", headers=auth).json()
+        stats = _wait(all_finished, 60, "all jobs to finish")
+        assert stats == {"pending": 0, "running": 0, "completed": 26, "failed": 1}
 
-        done, failed, counted = job(echo["id"]), job(failing["id"]), job(urgent["id"])
-        assert (done["status"], done["result"], done["worker"]) == ("completed", {"echo": "hello from the gateway"},
-                                                                    "it-worker")
-        assert (failed["status"], failed["error"]["message"]) == ("failed", "boom")
-        assert counted["status"] == "completed" and counted["result"]["words"] == 6
-        assert counted["started_at"] < done["started_at"]  # the high-priority job ran first
+        jobs = {job_id: api("GET", f"/jobs/{job_id}").json() for job_id in [echo, failing, counted, *sleepers]}
+        assert all(job["attempts"] == 1 for job in jobs.values())  # each ran exactly once
+        assert jobs[echo]["result"] == {"echo": "hello from the gateway"}
+        assert jobs[failing]["error"]["message"] == "boom"
+        assert jobs[counted]["result"]["words"] == 6
+        used = {job["worker"] for job in jobs.values()}
+        assert used == {"fleet-1", "fleet-2", "solo"}  # every worker got a share
+        # The workers' own heartbeat counters agree with the job records.
+        _wait(lambda: sum(w["completed"] for w in api("GET", "/admin/workers").json()) == 26
+              and sum(w["failed"] for w in api("GET", "/admin/workers").json()) == 1, 10, "heartbeat counters")
+        [malformed] = api("GET", "/admin/queues/default/malformed").json()
+        assert malformed["reason"] == "unknown_job"
 
-        lines = [json.loads(line) for line in worker_log.read_text().splitlines() if line.startswith("{")]
+        # A crash: the solo worker is killed and can't deregister. It turns stale.
+        solo.kill()
+        solo.wait(10)
+        _wait(lambda: api("GET", "/admin/workers/solo").json().get("health") == "stale", 10, "solo to turn stale")
+        assert api("DELETE", "/admin/workers/solo").status_code == 204
+
+        # Graceful stop through the management API: both supervised workers drain,
+        # exit with code 0, and the supervisor ends without restarting them.
+        for name in ("fleet-1", "fleet-2"):
+            assert api("POST", f"/admin/workers/{name}/drain").status_code == 202
+        assert supervisor.wait(30) == 0, supervisor_log.read_text()
+        assert api("GET", "/admin/workers").json() == []
+
+        lines = [json.loads(line) for log in (supervisor_log, solo_log)
+                 for line in log.read_text().splitlines() if line.startswith("{")]
         [echoed] = [line for line in lines if line["message"].startswith("demo.echo:")]
         assert echoed["correlation_id"] == "proc-1"  # the HTTP request and the job share a trace
-
-        stats = httpx.get(f"{base}/admin/jobs/stats", headers=auth).json()
-        assert stats["by_status"] == {"pending": 0, "running": 0, "completed": 2, "failed": 1}
-        [malformed] = httpx.get(f"{base}/admin/queues/default/malformed", headers=auth).json()
-        assert malformed["reason"] == "unknown_job"
     finally:
-        gateway.terminate()
-        gateway.wait(10)
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(10)
         for key in redis.scan_iter(match=f"{prefix}:*"):
             redis.delete(key)
         redis.close()

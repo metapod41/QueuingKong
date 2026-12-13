@@ -34,11 +34,13 @@ from gateway.audit.routes import router as audit_router
 from gateway.jobs import admin_router as admin_jobs_router
 from gateway.jobs import router as jobs_router
 from gateway.queues import admin_router as admin_queues_router
+from gateway.workers import router as admin_workers_router
 from job_queue.broker import StreamBroker, create_queue_redis
 from job_queue.config import QueueSettings
 from job_queue.inspection import QueueInspector
 from job_queue.manager import QueueManager
 from job_queue.registry import TaskRegistry, default_registry, load_task_modules
+from job_queue.workers import WorkerRegistry
 from gateway.abuse.hooks import register_abuse_hooks
 from gateway.caching.cache import ResponseCache
 from gateway.concurrency.limiter import ConcurrencyLimiter, register_concurrency_handlers
@@ -339,6 +341,7 @@ def build_app(
         routers=[
             router, auth_router, my_usage_router, admin_users_router, admin_router, traffic_admin_router,
             analytics_router, audit_router, jobs_router, admin_jobs_router, admin_queues_router,
+            admin_workers_router,
         ],
         readiness_checks=readiness or None,
         resources=resources,
@@ -364,6 +367,7 @@ def build_app(
     app.state.analytics = storage.analytics
     app.state.jobs = QueueManager(queue_broker, storage.jobs, task_registry)
     app.state.queue_inspector = QueueInspector(queue_broker)
+    app.state.worker_registry = WorkerRegistry(queue_redis, queue_settings)
     app.state.audit = AuditLog(
         storage.audit,
         enabled=settings.audit_log_enabled,

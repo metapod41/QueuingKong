@@ -2,7 +2,9 @@
 
     python -m job_queue tasks
     python -m job_queue submit demo.echo --payload '{"text": "hi"}' [--priority high]
-    python -m job_queue worker --name worker-1 [--queue default] [--max N]
+    python -m job_queue worker --name worker-1 [--queue default] [--concurrency 4] [--processes 1]
+    python -m job_queue workers
+    python -m job_queue worker-control <worker id> pause|resume|drain
     python -m job_queue job <job id>
     python -m job_queue jobs [--status failed]
     python -m job_queue stats | peek | pending | malformed ...
@@ -16,8 +18,7 @@ import argparse
 import asyncio
 import json
 import logging
-import os
-import socket
+import re
 import sys
 
 from core.logging import configure_logging
@@ -29,12 +30,15 @@ from job_queue.jobs import JobStatus, JobView
 from job_queue.manager import QueueManager
 from job_queue.messages import PRIORITIES
 from job_queue.registry import default_registry, load_task_modules
-from job_queue.runner import JobRunner
+from job_queue.serve import serve
 from job_queue.store import JobQuery, SqlJobStore
+from job_queue.supervisor import Supervisor
+from job_queue.worker import default_worker_name
+from job_queue.workers import WORKER_ID, WorkerRegistry
 
 logger = logging.getLogger("job_queue.cli")
 
-JOB_COMMANDS = {"submit", "worker", "job", "jobs"}
+JOB_COMMANDS = {"submit", "job", "jobs"}
 
 
 def _print(data) -> None:  # noqa: ANN001
@@ -56,7 +60,7 @@ async def _main(args: argparse.Namespace, settings: QueueSettings) -> int:
             return 2
         engine = create_database_engine(settings.database_url.get_secret_value())
         await ensure_schema_is_current(engine)
-    redis = create_queue_redis(settings, blocking_reads=args.command == "worker")
+    redis = create_queue_redis(settings)
     broker = StreamBroker(redis, settings)
     try:
         if engine is not None:
@@ -65,19 +69,15 @@ async def _main(args: argparse.Namespace, settings: QueueSettings) -> int:
         if args.command == "submit":
             job = await manager.submit(args.task, json.loads(args.payload), priority=args.priority)
             _print(JobView.of(job).model_dump(mode="json"))
-        elif args.command == "worker":
-            runner = JobRunner(broker, store, default_registry, queue=args.queue, name=args.name)
-            try:
-                if args.max:
-                    await runner.consumer.start()
-                    await runner.consumer.recover_pending()
-                    while sum((runner.stats.completed, runner.stats.failed, runner.stats.duplicates,
-                               runner.consumer.stats.malformed)) < args.max:
-                        await runner.consumer.poll_once()
-                else:
-                    await runner.run()
-            finally:
-                logger.info("Worker '%s' stopping: %s", args.name, runner.stats)
+        elif args.command == "workers":
+            _print([w.model_dump(mode="json") for w in await WorkerRegistry(redis, settings).list()])
+        elif args.command == "worker-control":
+            registry = WorkerRegistry(redis, settings)
+            if await registry.get(args.worker_id) is None:
+                print(f"no worker named {args.worker_id}", file=sys.stderr)
+                return 1
+            await registry.send_command(args.worker_id, args.command_name)
+            print(f"sent '{args.command_name}' to {args.worker_id}; it applies on the next heartbeat")
         elif args.command == "job":
             job = await manager.get(args.job_id)
             if job is None:
@@ -120,9 +120,15 @@ def main(argv: list[str] | None = None) -> int:
 
     worker = commands.add_parser("worker", help="run jobs from a queue")
     worker.add_argument("--queue", default="default")
-    worker.add_argument("--name", default=f"{socket.gethostname()}-{os.getpid()}",
-                        help="consumer name; reuse it after a restart to resume unacknowledged jobs")
-    worker.add_argument("--max", type=int, default=0, help="stop after this many messages")
+    worker.add_argument("--name", default=default_worker_name(),
+                        help="worker name; reuse it after a restart to resume unacknowledged jobs")
+    worker.add_argument("--concurrency", type=int, help="jobs per process at once (default QUEUE_WORKER_CONCURRENCY)")
+    worker.add_argument("--processes", type=int, default=1, help="worker processes, named <name>-1..N")
+
+    commands.add_parser("workers", help="list registered workers and their health")
+    control = commands.add_parser("worker-control", help="pause, resume or drain a worker")
+    control.add_argument("worker_id")
+    control.add_argument("command_name", choices=["pause", "resume", "drain"])
 
     job = commands.add_parser("job", help="show one job")
     job.add_argument("job_id")
@@ -141,6 +147,22 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     configure_logging("job-queue", args.log_level.upper(), log_format=args.log_format)
+    if args.command == "worker":
+        if not re.fullmatch(WORKER_ID, args.name):
+            parser.error("--name: 1-128 of A-Z a-z 0-9 . _ : - starting with a letter or digit")
+        if args.concurrency is not None and args.concurrency < 1:
+            parser.error("--concurrency must be at least 1")
+        if args.processes > 1:
+            settings = QueueSettings()
+            return Supervisor(
+                args.name, args.processes, queue=args.queue, concurrency=args.concurrency,
+                log_format=args.log_format, log_level=args.log_level.upper(),
+                shutdown_timeout=settings.worker_shutdown_timeout_seconds,
+            ).run()
+        try:
+            return asyncio.run(serve(args.name, queue=args.queue, concurrency=args.concurrency))
+        except KeyboardInterrupt:  # second Ctrl+C: running jobs stay RUNNING and are redelivered later
+            return 130
     try:
         return asyncio.run(_main(args, QueueSettings()))
     except KeyboardInterrupt:  # Ctrl+C: the running job stays RUNNING and is redelivered later

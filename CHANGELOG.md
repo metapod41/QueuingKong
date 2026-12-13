@@ -5,6 +5,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-13
+
+Brick 12: distributed worker architecture.
+
+### Added
+- `Worker`: concurrent job execution up to its capacity (claims only as many messages as it has free slots), strict-priority consumption with short blocking reads, heartbeats, `pause`/`resume`/`drain` commands, graceful shutdown with a deadline, and stepping aside when its name is taken over.
+- Worker registry in Redis: name lock with per-process tokens (no two live workers share a name), status records, health (`healthy`/`stale`) measured on the Redis server's clock, command keys.
+- `worker --processes N`: a supervisor running N spawned worker processes with stable names, restarting crashed children (bounded) and draining all on Ctrl+C/SIGTERM.
+- Management API: `GET /admin/workers`, `/admin/workers/{id}`, `POST /admin/workers/{id}/pause|resume|drain`, `DELETE /admin/workers/{id}`; audited. CLI: `workers`, `worker-control`, `worker --concurrency/--processes`.
+- Settings: `QUEUE_WORKER_CONCURRENCY`, `QUEUE_WORKER_HEARTBEAT_SECONDS`, `QUEUE_WORKER_STALE_AFTER_SECONDS`, `QUEUE_WORKER_RECORD_TTL_SECONDS`, `QUEUE_WORKER_SHUTDOWN_TIMEOUT_SECONDS`.
+- About 30 tests, including a multi-process test: a supervisor with two workers plus an independent worker share one queue (every job runs exactly once), a killed worker turns stale, and drained workers let the supervisor exit cleanly.
+
+### Changed
+- `worker` runs jobs concurrently (`--concurrency`); its `--max` option is gone (stop workers with a signal or the `drain` command).
+- `QueueConsumer` exposes `fetch()` and `process()` so callers can run messages concurrently.
+
 ## [0.11.0] - 2026-12-13
 
 Brick 11: custom job queue engine.

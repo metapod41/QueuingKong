@@ -910,11 +910,54 @@ Each queue has three lanes (`qk:queue:{default}:high`, `qk:queue:{default}` and 
 
 Only task *names* travel through Redis. A worker runs only functions its own deployment registered (`QUEUE_TASK_MODULES`), whatever a message says. The gateway imports the same task modules to validate payloads, but never calls the functions. Sync task functions run in a thread (`asyncio.to_thread`) so they can't block the worker's event loop; a timeout stops *waiting* for a thread but can't kill it.
 
+## Distributed workers (Brick 12)
+
+```
+                 Redis (queue + worker registry)                      PostgreSQL (jobs)
+   gateway ----> qk:queue:{default}[:high|:low]  <----+-----+-----+       ^
+   /admin/workers  qk:queue:workers (zset)            |     |     |       |
+       |           qk:queue:worker:<id>      (status) |     |     |       |
+       +---------> qk:queue:worker:<id>:command       |     |     |       |
+                   qk:queue:worker:<id>:lock          |     |     |       |
+                                                 fleet-1 fleet-2  solo ---+
+                                                 (supervisor: --processes 2)
+```
+
+### A worker
+
+`job_queue/worker.py`. One process, one asyncio event loop, up to `concurrency` jobs at once.
+
+| Concern | Design |
+|---|---|
+| Identity | The worker's name is its consumer name in the queue's consumer group and its key in the registry. Default `<hostname>-<pid>`; pass `--name` for a stable name, so a restart resumes the predecessor's unacknowledged messages. |
+| Registration | A **name lock** (`SET NX PX` with a random per-process token, renewed by each heartbeat, TTL = `QUEUE_WORKER_STALE_AFTER_SECONDS`). A second live process with the same name is refused: two processes sharing one consumer name would share one pending list. Release and renewal compare the token (Lua), so a process never touches a successor's lock. |
+| Capacity | The worker claims only as many messages as it has free slots (`XREADGROUP COUNT = free`), and none when full. Messages stay in the stream for whichever worker is free: the queue load-balances (pull model), and a slow worker never hoards work. |
+| Consumption | Strict priority lanes (Brick 11) with short blocking reads (at most 1 s), so a stop request is noticed quickly without cancelling a read that may already have claimed messages. |
+| Heartbeat | Every `QUEUE_WORKER_HEARTBEAT_SECONDS`: renew the name lock, pick up a pending command, publish the status record (state, active jobs, completed and failed counts, concurrency, host, pid, version). |
+| Health | `healthy` while the last heartbeat is younger than `QUEUE_WORKER_STALE_AFTER_SECONDS`, else `stale` (crashed, frozen or partitioned). The record expires after `QUEUE_WORKER_RECORD_TTL_SECONDS`. Ages are measured on the **Redis server's clock** (`TIME`), for writing and judging heartbeats, so clock skew between machines doesn't matter. |
+| Commands | `pause` (stop claiming; running jobs continue), `resume`, `drain` (graceful stop). Left in a per-worker key by the management API and applied on the next heartbeat: a key survives a brief disconnection, Pub/Sub wouldn't. A read already waiting when `pause` arrives may still deliver one batch, which is then processed. |
+| Shutdown | Signal (first Ctrl+C/SIGTERM), `drain`, or a lost name lock: stop claiming, let running jobs finish for up to `QUEUE_WORKER_SHUTDOWN_TIMEOUT_SECONDS`, cancel the rest (they stay `running` with their messages pending and run again later), deregister, release the name. A second signal aborts at once. |
+| Being replaced | If a heartbeat finds another token in the name lock (this process was presumed dead after being frozen or unreachable for longer than the stale timeout), it stops claiming and exits. Without fencing tokens, a frozen worker that wakes up could still finish a job it had started; leases and fencing are Brick 15. |
+
+### Many workers
+
+- **Separate processes** share the queue through the consumer group: each message goes to one of them, and every job ran exactly once in the multi-process test (attempts = 1 for all 27 jobs across three workers).
+- **`--processes N`** (`job_queue/supervisor.py`) starts N workers named `<name>-1..N` with the `spawn` start method (fresh interpreters; `fork` would copy the parent's threads and sockets). Processes give CPU parallelism that asyncio tasks can't (the GIL).
+- **Restarts**: a child that exits with code 0 stopped on purpose (drained) and isn't restarted; a crashed child is restarted under the same name (resuming its pending messages), at most 5 times a minute, then given up on. Ctrl+C or SIGTERM drains every child; stragglers are terminated after the shutdown timeout.
+
+### Management
+
+`GET /admin/workers` and `/admin/workers/{id}` (with health and heartbeat age), `POST /admin/workers/{id}/pause|resume|drain` (202: delivered on the next heartbeat; 409 for a stale worker), `DELETE /admin/workers/{id}` (forget a stale worker; 409 if it's alive). Each action is audited (`worker.pause`, `worker.resume`, `worker.drain`, `worker.remove`). The CLI has `workers` and `worker-control`.
+
+### Not yet
+
+Reclaiming a dead worker's pending messages (`XAUTOCLAIM` by idle time), visibility timeouts and fencing are Brick 15. Until then, a crashed worker's in-flight jobs run again only when a worker with the same name starts.
+
 ## Planned evolution
 
 | Brick | Architectural change |
 |---|---|
-| 12–15 | Worker fleets, retries and dead-letter queue, scheduling, crash recovery, on top of the Brick 10-11 queue and job engine |
+| 13–15 | Retries and dead-letter queue, scheduling, crash recovery, on top of the Brick 10-12 queue, job engine and workers |
 
 ## Naming note: no top-level `queue` package
 

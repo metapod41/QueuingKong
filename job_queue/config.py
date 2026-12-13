@@ -7,7 +7,7 @@ duplicating configuration.
 
 import re
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from core.config import ENV_FILE
@@ -51,6 +51,17 @@ class QueueSettings(BaseSettings):
     default_task_timeout_seconds: float = Field(default=300.0, gt=0, le=86_400)
     max_result_bytes: int = Field(default=64 * 1024, ge=256, le=4 * 1024 * 1024)
 
+    # Workers (Brick 12).
+    worker_concurrency: int = Field(default=4, ge=1, le=1000)  # jobs one worker process runs at once
+    worker_heartbeat_seconds: float = Field(default=5.0, gt=0, le=300)
+    # A worker that hasn't sent a heartbeat for this long is reported "stale"
+    # (probably dead or frozen); its name lock expires at the same moment.
+    worker_stale_after_seconds: float = Field(default=15.0, gt=0, le=3600)
+    # Its registry record disappears this long after the last heartbeat.
+    worker_record_ttl_seconds: float = Field(default=300.0, gt=0, le=86_400)
+    # On shutdown, running jobs get this long to finish before they are cancelled.
+    worker_shutdown_timeout_seconds: float = Field(default=30.0, ge=0, le=3600)
+
     @field_validator("queues")
     @classmethod
     def _valid_names(cls, names: list[str]) -> list[str]:
@@ -65,3 +76,11 @@ class QueueSettings(BaseSettings):
     @classmethod
     def _blank_is_none(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value
+
+    @model_validator(mode="after")
+    def _worker_timings(self) -> "QueueSettings":
+        if self.worker_stale_after_seconds <= self.worker_heartbeat_seconds:
+            raise ValueError("worker_stale_after_seconds must exceed worker_heartbeat_seconds")
+        if self.worker_record_ttl_seconds < self.worker_stale_after_seconds:
+            raise ValueError("worker_record_ttl_seconds must be at least worker_stale_after_seconds")
+        return self

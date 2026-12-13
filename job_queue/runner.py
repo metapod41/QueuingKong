@@ -73,6 +73,7 @@ class JobRunner:
         self.settings = broker.settings
         self.name = name
         self.stats = RunnerStats()
+        self.active: set[str] = set()  # ids of jobs executing now (reported in heartbeats)
         self.consumer = QueueConsumer(
             broker, queue, name, self.execute, block_ms=block_ms, count=1, priorities=PRIORITIES
         )
@@ -119,6 +120,13 @@ class JobRunner:
         )
         args = (payload, context) if task.wants_context else (payload,)
         timeout = task.timeout_seconds or self.settings.default_task_timeout_seconds
+        self.active.add(job.id)
+        try:
+            await self._invoke(job, task, args, timeout)
+        finally:
+            self.active.discard(job.id)
+
+    async def _invoke(self, job, task, args: tuple, timeout: float) -> None:  # noqa: ANN001
         try:
             async with asyncio.timeout(timeout) as deadline:
                 if task.is_async:
