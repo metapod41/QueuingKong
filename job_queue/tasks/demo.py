@@ -7,6 +7,7 @@ from collections import Counter
 from pydantic import BaseModel, Field
 
 from job_queue.registry import JobContext, task
+from job_queue.retry import NO_RETRY, RetryableError, RetryPolicy
 
 
 class EchoPayload(BaseModel):
@@ -19,6 +20,10 @@ class SleepPayload(BaseModel):
 
 class FailPayload(BaseModel):
     message: str = Field(default="demo.fail always fails", max_length=200)
+
+
+class FlakyPayload(BaseModel):
+    fail_times: int = Field(default=2, ge=0, le=10)
 
 
 class WordCountPayload(BaseModel):
@@ -40,10 +45,18 @@ async def sleep(payload: SleepPayload) -> dict:
     return {"slept_seconds": payload.seconds}
 
 
-@task("demo.fail", payload=FailPayload)
+@task("demo.fail", payload=FailPayload, retry=NO_RETRY)
 async def fail(payload: FailPayload) -> None:
-    """Always raise, to show failure handling."""
+    """Always raise and never retry: goes straight to the dead-letter queue."""
     raise RuntimeError(payload.message)
+
+
+@task("demo.flaky", payload=FlakyPayload, retry=RetryPolicy(max_attempts=4, base_seconds=0.5, max_seconds=5))
+async def flaky(payload: FlakyPayload, ctx: JobContext) -> dict:
+    """Fail the first ``fail_times`` attempts, then succeed: shows retries with backoff."""
+    if ctx.attempt <= payload.fail_times:
+        raise RetryableError(f"attempt {ctx.attempt} failed on purpose")
+    return {"succeeded_on_attempt": ctx.attempt}
 
 
 @task("demo.word_count", payload=WordCountPayload)

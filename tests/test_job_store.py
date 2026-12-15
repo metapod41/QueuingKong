@@ -63,7 +63,8 @@ async def test_failures_store_the_error(store) -> None:
     await store.mark_running(job.id, "w1", T0)
     failed = await store.mark_failed(job.id, JobError("ValueError", "bad", "Traceback..."), T0)
     assert failed.status is JobStatus.FAILED
-    assert (await store.get(job.id)).error == {"type": "ValueError", "message": "bad", "traceback": "Traceback..."}
+    assert (await store.get(job.id)).error == {"type": "ValueError", "message": "bad", "traceback": "Traceback...",
+                                                "kind": "permanent"}
 
 
 async def test_illegal_transitions_change_nothing(store) -> None:
@@ -114,7 +115,7 @@ async def test_stats(store) -> None:
     jobs, _ = await store.query(JobQuery(task="a"))
     await store.mark_failed(jobs[0].id, JobError("X", "y"), T0)
     stats = await store.stats()
-    assert stats.by_status == {"pending": 2, "running": 0, "completed": 0, "failed": 1}
+    assert stats.by_status == {"pending": 2, "running": 0, "retrying": 0, "completed": 0, "failed": 1}
     assert [(c.task, c.pending, c.failed) for c in stats.by_task] == [("a", 1, 1), ("b", 1, 0)]
     mine = await store.stats(submitted_by=OWNER.id)
     assert mine.by_status["pending"] == 1 and [c.task for c in mine.by_task] == ["b"]

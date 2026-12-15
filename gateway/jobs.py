@@ -19,7 +19,7 @@ from gateway.auth.dependencies import CurrentPrincipal, require_roles
 from gateway.auth.models import Principal, Role
 from gateway.queues import unavailable
 from gateway.rate_limiting.dependencies import RateLimited
-from job_queue.jobs import Job, JobStatus, JobView
+from job_queue.jobs import Job, JobFailure, JobStatus, JobView
 from job_queue.manager import EnqueueFailed, QueueManager, QueueNotConfigured, TaskNotAllowed
 from job_queue.messages import TASK_NAME, MessageTooLarge
 from job_queue.registry import UnknownTaskError
@@ -48,6 +48,7 @@ class TaskInfo(BaseModel):
     priority: str
     timeout_seconds: float | None
     roles: list[str]  # empty: any authenticated caller
+    max_attempts: int  # failed executions before the job is given up on
     payload_schema: dict[str, Any]
 
 
@@ -75,6 +76,15 @@ def _reject_oversized(request: Request) -> None:
         raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, f"Jobs are limited to {limit} bytes")
 
 
+def invalid_payload(exc: ValidationError) -> Response:
+    # Where and why, never the submitted values (they may be sensitive).
+    details = [
+        {"location": ["body", "payload", *err["loc"]], "message": err["msg"], "type": err["type"]}
+        for err in exc.errors()
+    ]
+    return error_response(status.HTTP_422_UNPROCESSABLE_CONTENT, "Invalid payload for this task", details)
+
+
 @router.get("/tasks", response_model=list[TaskInfo], summary="Tasks you can submit")
 async def list_tasks(principal: CurrentPrincipal, jobs: Jobs) -> list[TaskInfo]:
     roles = {str(r) for r in principal.roles}
@@ -82,6 +92,7 @@ async def list_tasks(principal: CurrentPrincipal, jobs: Jobs) -> list[TaskInfo]:
         TaskInfo(
             name=t.name, description=t.description, queue=t.queue, priority=t.priority,
             timeout_seconds=t.timeout_seconds, roles=sorted(t.roles), payload_schema=t.schema(),
+            max_attempts=t.retry_policy(jobs.broker.settings).max_attempts,
         )
         for t in jobs.registry.all()
         if not t.roles or t.roles & roles
@@ -106,12 +117,7 @@ async def submit_job(body: SubmitJob, principal: CurrentPrincipal, jobs: Jobs, r
     except TaskNotAllowed:
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"You may not submit task '{body.task}'") from None
     except ValidationError as exc:
-        # Where and why, never the submitted values (they may be sensitive).
-        details = [
-            {"location": ["body", "payload", *err["loc"]], "message": err["msg"], "type": err["type"]}
-            for err in exc.errors()
-        ]
-        return error_response(status.HTTP_422_UNPROCESSABLE_CONTENT, "Invalid payload for this task", details)
+        return invalid_payload(exc)
     except MessageTooLarge as exc:
         raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, f"Jobs are limited to {exc.limit} bytes") from None
     except QueueNotConfigured as exc:
@@ -135,6 +141,12 @@ async def _visible_job(jobs: QueueManager, job_id: str, principal: Principal) ->
 @router.get("/jobs/{job_id}", response_model=JobView, summary="One of your jobs")
 async def get_job(job_id: JobId, principal: CurrentPrincipal, jobs: Jobs) -> JobView:
     return JobView.of(await _visible_job(jobs, job_id, principal))
+
+
+@router.get("/jobs/{job_id}/failures", response_model=list[JobFailure], summary="Every failed attempt, oldest first")
+async def job_failures(job_id: JobId, principal: CurrentPrincipal, jobs: Jobs) -> list[JobFailure]:
+    await _visible_job(jobs, job_id, principal)
+    return await jobs.failures(job_id)
 
 
 @router.get("/jobs", response_model=JobList, summary="Your jobs, newest first")

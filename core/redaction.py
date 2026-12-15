@@ -44,7 +44,7 @@ _TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"(?i)((?:^|(?<=[?&;\s\"'(,{\[]))"
-            r"(?:access_token|refresh_token|token|api_key|apikey|key|password|secret)=)[^&\s;\"',)}\]]+"
+            r"(?:access_token|refresh_token|token|api_key|apikey|key|password|secret)=)(?!\[REDACTED\])[^&\s;\"',)}\]]+"
         ),
         r"\1" + REDACTED,
     ),

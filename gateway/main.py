@@ -31,6 +31,7 @@ from gateway.analytics.routes import admin_router as analytics_router
 from gateway.analytics.routes import self_router as my_usage_router
 from gateway.audit.log import AuditLog
 from gateway.audit.routes import router as audit_router
+from gateway.dead_letters import router as dead_letters_router
 from gateway.jobs import admin_router as admin_jobs_router
 from gateway.jobs import router as jobs_router
 from gateway.queues import admin_router as admin_queues_router
@@ -341,7 +342,7 @@ def build_app(
         routers=[
             router, auth_router, my_usage_router, admin_users_router, admin_router, traffic_admin_router,
             analytics_router, audit_router, jobs_router, admin_jobs_router, admin_queues_router,
-            admin_workers_router,
+            admin_workers_router, dead_letters_router,
         ],
         readiness_checks=readiness or None,
         resources=resources,

@@ -36,7 +36,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
+from job_queue.config import QueueSettings
 from job_queue.messages import PRIORITIES, TASK_NAME, Priority
+from job_queue.retry import RetryPolicy
 
 
 class AnyPayload(BaseModel):
@@ -53,7 +55,7 @@ class JobContext:
     task: str
     queue: str
     priority: Priority
-    attempt: int  # 1 on the first execution, higher after a redelivery
+    attempt: int  # 1 on the first execution, higher after a retry or redelivery
     correlation_id: str | None
     submitted_by: UUID | None
 
@@ -74,10 +76,17 @@ class TaskDefinition:
     description: str
     wants_context: bool  # the function takes (payload, ctx) rather than (payload)
     is_async: bool
+    retry: RetryPolicy | None = None  # None: the QUEUE_* defaults
 
     def validate_payload(self, payload: dict[str, Any]) -> BaseModel:
         """Raises pydantic.ValidationError."""
         return self.payload_model.model_validate(payload)
+
+    def retry_policy(self, settings: QueueSettings) -> RetryPolicy:
+        return self.retry or RetryPolicy(
+            max_attempts=settings.default_max_attempts, base_seconds=settings.retry_base_seconds,
+            max_seconds=settings.retry_max_seconds,
+        )
 
     def schema(self) -> dict[str, Any]:
         return self.payload_model.model_json_schema()
@@ -107,6 +116,7 @@ class TaskRegistry:
         priority: Priority = "normal",
         timeout_seconds: float | None = None,
         roles: Iterable[str] = (),
+        retry: RetryPolicy | None = None,
         description: str | None = None,
     ) -> TaskDefinition:
         if not TASK_NAME.fullmatch(name):
@@ -125,6 +135,7 @@ class TaskRegistry:
             timeout_seconds=timeout_seconds, roles=frozenset(roles),
             description=description or (inspect.getdoc(func) or "").split("\n")[0],
             wants_context=len(parameters) == 2, is_async=inspect.iscoroutinefunction(func),
+            retry=retry,
         )
         self._tasks[name] = definition
         return definition

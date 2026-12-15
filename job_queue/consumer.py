@@ -14,10 +14,12 @@ ordering. Concurrent execution and worker fleets are Brick 12.
 Outcomes per message:
 
 * **Handled**: acknowledged (and deleted). Only now is the message done.
-* **Handler raised**: *not* acknowledged. It stays in this consumer's pending
-  list with its delivery count, and is delivered again when this consumer
-  restarts. Retries with backoff and the dead-letter queue are Brick 13;
-  reclaiming messages from consumers that never return is Brick 15.
+* **Handler raised ``RetryLater``**: replaced by a delayed copy (Brick 13).
+* **Handler raised anything else**: *not* acknowledged. It stays in this
+  consumer's pending list with its delivery count, and is delivered again when
+  this consumer restarts. (Failed jobs don't end up here: the runner records
+  them and retries or dead-letters the job. This is for trouble recording an
+  outcome.) Reclaiming messages from consumers that never return is Brick 15.
 * **Malformed**: moved to the quarantine stream at once. Retrying a message
   that can never be decoded would only fail forever (a poison message).
 * **Cancelled** (shutdown mid-task): not acknowledged; delivered again later.
@@ -56,11 +58,25 @@ class RejectMessage(Exception):
         self.detail = detail
 
 
+class RetryLater(Exception):
+    """Raised by a handler that wants the message delivered again after a delay.
+
+    ``successor`` is the message to schedule (normally the same one with its
+    retry counter increased).
+    """
+
+    def __init__(self, successor: Message, delay_seconds: float) -> None:
+        super().__init__(f"retry in {delay_seconds:.1f}s")
+        self.successor = successor
+        self.delay_seconds = delay_seconds
+
+
 @dataclass
 class ConsumerStats:
     processed: int = 0
     failed: int = 0
     malformed: int = 0
+    retried: int = 0  # scheduled for a later attempt
     recovered: int = 0  # pending messages re-read at startup
 
 
@@ -182,6 +198,10 @@ class QueueConsumer:
                 )
                 self.stats.malformed += 1
                 logger.warning("Quarantined message %s on '%s': %s", entry.stream_id, self.queue, exc.reason)
+                return
+            except RetryLater as exc:
+                await self.broker.retry_later(self.queue, entry, exc.successor, exc.delay_seconds)
+                self.stats.retried += 1
                 return
             except Exception:
                 self.stats.failed += 1

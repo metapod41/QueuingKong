@@ -106,6 +106,8 @@ def test_a_worker_fleet_shares_the_queue(tmp_path: Path) -> None:
         echo = submit("demo.echo", {"text": "hello from the gateway"})
         failing = submit("demo.fail", {"message": "boom"})
         counted = submit("demo.word_count", {"text": "to be or not to be"}, priority="high")
+        # Fails twice, is retried with backoff (by whichever worker), then succeeds.
+        flaky = submit("demo.flaky", {"fail_times": 2})
         # 8 slots in total; 24 half-second jobs keep all of them busy for a while.
         sleepers = [submit("demo.sleep", {"seconds": 0.5}) for _ in range(24)]
         redis.xadd(f"{prefix}:{{default}}", {"v": "1", "body": json.dumps({
@@ -114,20 +116,26 @@ def test_a_worker_fleet_shares_the_queue(tmp_path: Path) -> None:
 
         def all_finished() -> dict | None:
             stats = api("GET", "/admin/jobs/stats").json()["by_status"]
-            return stats if stats["completed"] + stats["failed"] == 27 else None
+            return stats if stats["completed"] + stats["failed"] == 28 else None
 
         stats = _wait(all_finished, 60, "all jobs to finish")
-        assert stats == {"pending": 0, "running": 0, "completed": 26, "failed": 1}
+        assert stats == {"pending": 0, "running": 0, "retrying": 0, "completed": 27, "failed": 1}
 
         jobs = {job_id: api("GET", f"/jobs/{job_id}").json() for job_id in [echo, failing, counted, *sleepers]}
         assert all(job["attempts"] == 1 for job in jobs.values())  # each ran exactly once
+        recovered = api("GET", f"/jobs/{flaky}").json()
+        assert (recovered["status"], recovered["attempts"], recovered["result"]) == (
+            "completed", 3, {"succeeded_on_attempt": 3})
+        assert len(api("GET", f"/jobs/{flaky}/failures").json()) == 2
+        [dead] = api("GET", "/admin/dead-letters").json()["items"]
+        assert dead["id"] == failing
         assert jobs[echo]["result"] == {"echo": "hello from the gateway"}
         assert jobs[failing]["error"]["message"] == "boom"
         assert jobs[counted]["result"]["words"] == 6
         used = {job["worker"] for job in jobs.values()}
         assert used == {"fleet-1", "fleet-2", "solo"}  # every worker got a share
         # The workers' own heartbeat counters agree with the job records.
-        _wait(lambda: sum(w["completed"] for w in api("GET", "/admin/workers").json()) == 26
+        _wait(lambda: sum(w["completed"] for w in api("GET", "/admin/workers").json()) == 27
               and sum(w["failed"] for w in api("GET", "/admin/workers").json()) == 1, 10, "heartbeat counters")
         [malformed] = api("GET", "/admin/queues/default/malformed").json()
         assert malformed["reason"] == "unknown_job"

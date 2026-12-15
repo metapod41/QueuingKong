@@ -17,6 +17,8 @@ Lifecycle::
 * **Heartbeat**: every ``worker_heartbeat_seconds`` the worker renews its name
   lock, publishes its status (state, active jobs, counters) and picks up a
   pending command (pause, resume, drain).
+* **Retries**: every ``retry_poll_seconds`` the worker moves retries whose delay
+  is over from the delayed set into the queue (atomic, so all workers may do it).
 * **Shutdown** (signal, ``drain`` command, or lost name lock): stop claiming
   messages, let running jobs finish for up to ``worker_shutdown_timeout_seconds``,
   then cancel the rest. A cancelled job stays RUNNING with its message
@@ -76,7 +78,7 @@ class Worker:
         self.stop_reason: str | None = None
         self._token = uuid.uuid4().hex
         self._stop = asyncio.Event()
-        self._heartbeats_done = asyncio.Event()
+        self._background_done = asyncio.Event()
         self._resumed = asyncio.Event()
         self._resumed.set()
         self._active: set[asyncio.Task[None]] = set()
@@ -125,6 +127,7 @@ class Worker:
             priorities=list(self.consumer.priorities), concurrency=self.concurrency, state=self.state,
             active=len(self._active), active_jobs=sorted(self.runner.active)[:50],
             completed=self.runner.stats.completed, failed=self.runner.stats.failed,
+            retried=self.runner.stats.retried,
             started_at=self.started_at, version=__version__,
         )
 
@@ -145,13 +148,23 @@ class Worker:
         # Keeps beating while draining, so the worker isn't reported stale.
         # Ended cooperatively by run(), never cancelled in the middle of a Redis
         # command (a cancelled command can leave a connection mid-reply).
-        while not self._heartbeats_done.is_set():
+        while not self._background_done.is_set():
             try:
                 await self._heartbeat_once()
             except (RedisError, OSError) as exc:
                 logger.warning("Heartbeat failed (%s); will retry", type(exc).__name__)
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._heartbeats_done.wait(), timeout=self.settings.worker_heartbeat_seconds)
+                await asyncio.wait_for(self._background_done.wait(), timeout=self.settings.worker_heartbeat_seconds)
+
+    async def _promotions(self) -> None:
+        while not self._background_done.is_set():
+            try:
+                while await self.consumer.broker.promote_due(self.queue) == 100:
+                    pass  # a full batch: there may be more
+            except (RedisError, OSError) as exc:
+                logger.warning("Could not check for due retries (%s); will retry", type(exc).__name__)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._background_done.wait(), timeout=self.settings.retry_poll_seconds)
 
     # --- Running ----------------------------------------------------------------------------
 
@@ -207,10 +220,14 @@ class Worker:
     async def run(self) -> None:
         """Run until stopped. Raises WorkerNameInUse if the name is taken by a live worker."""
         await self.workers.acquire_name(self.name, self._token)
-        heartbeats: asyncio.Task[None] | None = None
+        background: asyncio.Future | None = None
         try:
             await self.consumer.start()
-            heartbeats = asyncio.create_task(self._heartbeats(), name=f"heartbeat:{self.name}")
+            background = asyncio.gather(
+                asyncio.create_task(self._heartbeats(), name=f"heartbeat:{self.name}"),
+                asyncio.create_task(self._promotions(), name=f"retries:{self.name}"),
+                return_exceptions=True,  # an unexpected error must not skip deregistration below
+            )
             recovered = await self.consumer.recover_pending()  # this name's unacknowledged messages
             if recovered:
                 logger.info("Worker '%s' resumed %d unacknowledged message(s)", self.name, recovered)
@@ -222,12 +239,14 @@ class Worker:
         finally:
             self.state = "stopped"
             self._stop.set()
-            self._heartbeats_done.set()
-            if heartbeats is not None:
+            self._background_done.set()
+            if background is not None:
                 try:
-                    await asyncio.wait_for(asyncio.shield(heartbeats), timeout=10)
+                    for outcome in await asyncio.wait_for(asyncio.shield(background), timeout=10):
+                        if isinstance(outcome, Exception):
+                            logger.error("A background loop of worker '%s' died", self.name, exc_info=outcome)
                 except (TimeoutError, asyncio.CancelledError):
-                    heartbeats.cancel()  # last resort: a heartbeat stuck on a hung Redis
+                    background.cancel()  # last resort: a heartbeat stuck on a hung Redis
             with contextlib.suppress(RedisError, OSError):
                 await self.workers.deregister(self.name)
                 await self.workers.release_name(self.name, self._token)

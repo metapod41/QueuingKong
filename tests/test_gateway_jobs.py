@@ -130,7 +130,7 @@ def test_admin_job_inspection(make_gateway) -> None:
     everyone = client.get("/admin/jobs", headers=root, params={"submitted_by": job["submitted_by"]}).json()
     assert len(everyone["items"]) == 2
     stats = client.get("/admin/jobs/stats", headers=root).json()
-    assert stats["by_status"] == {"pending": 0, "running": 0, "completed": 1, "failed": 1}
+    assert stats["by_status"] == {"pending": 0, "running": 0, "retrying": 0, "completed": 1, "failed": 1}
     assert {(c["task"], c["completed"], c["failed"]) for c in stats["by_task"]} == {("demo.echo", 1, 0), ("demo.fail", 0, 1)}
     assert client.get(f"/jobs/{job['id']}", headers=root).status_code == 200  # admins may read any job
 

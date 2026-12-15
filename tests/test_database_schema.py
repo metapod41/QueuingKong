@@ -19,7 +19,7 @@ NOW = datetime(2026, 12, 10, tzinfo=UTC)
 
 
 async def test_migrations_reach_the_expected_revision(db_engine) -> None:
-    assert await current_schema_revision(db_engine) == expected_schema_revision() == "0003"
+    assert await current_schema_revision(db_engine) == expected_schema_revision() == "0004"
     await ensure_schema_is_current(db_engine)
 
 
@@ -122,4 +122,4 @@ async def test_downgrade_removes_everything(db_engine) -> None:
     await downgrade(db_engine)
     assert await current_schema_revision(db_engine) is None
     await upgrade(db_engine)  # and the cycle is repeatable
-    assert await current_schema_revision(db_engine) == "0003"
+    assert await current_schema_revision(db_engine) == "0004"

@@ -34,6 +34,7 @@ class QueueStats(BaseModel):
     oldest_waiting_age_seconds: float | None  # how far behind the consumers are
     oldest_pending_idle_ms: int | None  # longest-running (or stuck) delivery
     malformed: int  # quarantined entries kept
+    delayed: int  # retries waiting for their time (whole queue, all priorities)
     max_length: int  # 0 = unbounded
 
 
@@ -50,6 +51,12 @@ class QueuedMessage(BaseModel):
     state: str  # "waiting" or "pending"
     message: Message | None  # None when it can't be decoded
     malformed_reason: str | None = None
+
+
+class DelayedMessage(BaseModel):
+    due_at: datetime  # Redis's clock
+    priority: str
+    message: Message
 
 
 class MalformedEntry(BaseModel):
@@ -85,6 +92,7 @@ class QueueInspector:
         key = self.broker.stream_key(queue, priority)
         length = await self.redis.xlen(key)
         malformed = await self.redis.xlen(self.broker.malformed_key(queue))
+        delayed = await self.redis.zcard(self.broker.delayed_key(queue))
         group = await self._group(queue, priority)
         pending, consumers, oldest_waiting, oldest_idle = 0, [], None, None
         if group is not None:
@@ -106,7 +114,7 @@ class QueueInspector:
                 oldest_idle = max(int(p["time_since_delivered"]) for p in oldest) if oldest else None
         return QueueStats(
             queue=queue, priority=priority, length=length, waiting=max(length - pending, 0), pending=pending, consumers=consumers,
-            oldest_waiting_age_seconds=oldest_waiting, oldest_pending_idle_ms=oldest_idle, malformed=malformed,
+            oldest_waiting_age_seconds=oldest_waiting, oldest_pending_idle_ms=oldest_idle, malformed=malformed, delayed=delayed,
             max_length=self.broker.settings.max_length,
         )
 
@@ -141,6 +149,18 @@ class QueueInspector:
                 stream_id=entry.stream_id, enqueued_at=stream_id_time(entry.stream_id),
                 state="waiting" if _later(entry.stream_id, last_delivered) else "pending",
                 message=message, malformed_reason=reason,
+            ))
+        return result
+
+    async def delayed(self, queue: str, count: int = 20) -> list[DelayedMessage]:
+        """Messages waiting to be retried, soonest first."""
+        rows = await self.redis.zrange(self.broker.delayed_key(queue), 0, count - 1, withscores=True)
+        result = []
+        for member, due_ms in rows:
+            priority, _version, body = _str(member).split("|", 2)
+            result.append(DelayedMessage(
+                due_at=datetime.fromtimestamp(due_ms / 1000, UTC), priority=priority,
+                message=Message.model_validate_json(body),
             ))
         return result
 

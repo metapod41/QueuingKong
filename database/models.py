@@ -9,6 +9,7 @@
     audit_log                       append-only record of security-relevant actions
                                     (no foreign keys: nothing may rewrite it)
     jobs       *---1 users          background jobs and their lifecycle (Brick 11)
+    job_failures *---1 jobs         every failed attempt of a job (Brick 13)
 
 Constraint names follow a fixed convention, so Alembic migrations can refer
 to them by name, identically on every database.
@@ -221,13 +222,16 @@ class JobRow(Base):
 
     __tablename__ = "jobs"
     __table_args__ = (
-        CheckConstraint("status IN ('pending', 'running', 'completed', 'failed')", name="status_valid"),
+        CheckConstraint("status IN ('pending', 'running', 'retrying', 'completed', 'failed')", name="status_valid"),
         CheckConstraint("priority IN ('high', 'normal', 'low')", name="priority_valid"),
         CheckConstraint("attempts >= 0", name="attempts_non_negative"),
         # Ids are UUIDv7 (time-ordered): "newest first" per filter is an index range scan on (filter, id).
         Index("ix_jobs_status_id", "status", "id"),
         Index("ix_jobs_submitted_by_id", "submitted_by", "id"),
         Index("ix_jobs_task_id", "task", "id"),
+        # The dead-letter queue: a small subset of rows, so a partial index.
+        Index("ix_jobs_dead_letters", "id", postgresql_where=text("dead_lettered_at IS NOT NULL"),
+              sqlite_where=text("dead_lettered_at IS NOT NULL")),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -247,3 +251,28 @@ class JobRow(Base):
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    # Retries and dead-lettering (Brick 13)
+    failures: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    dead_lettered_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    requeues: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+
+
+class JobFailureRow(Base):
+    """One failed attempt. Written in the same transaction as the job's status change."""
+
+    __tablename__ = "job_failures"
+    __table_args__ = (Index("ix_job_failures_job_id_id", "job_id", "id"),)
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(32), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False)
+    round: Mapped[int] = mapped_column(Integer, nullable=False)
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False)
+    worker: Mapped[str | None] = mapped_column(String(128))
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    type: Mapped[str] = mapped_column(String(200), nullable=False)
+    message: Mapped[str] = mapped_column(String(1000), nullable=False)
+    traceback: Mapped[str | None] = mapped_column(String(4000))
+    occurred_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    retry_at: Mapped[datetime | None] = mapped_column(UTCDateTime)

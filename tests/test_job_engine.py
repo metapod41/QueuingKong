@@ -122,7 +122,7 @@ def test_registry_rejects_bad_definitions(name, func, options, error) -> None:
 @pytest.fixture
 async def engine(redis):
     prefix = f"qkjobs:{uuid.uuid4().hex[:8]}"
-    settings = QueueSettings(_env_file=None, key_prefix=prefix, max_result_bytes=1000)
+    settings = QueueSettings(_env_file=None, key_prefix=prefix, max_result_bytes=1000, default_max_attempts=1)
     broker = StreamBroker(redis, settings)
     store = InMemoryJobStore()
     registry = _registry()
@@ -358,9 +358,10 @@ async def test_stats_count_jobs_by_status_and_task(engine) -> None:
     await _drain(runner)
     await manager.submit("greet", {"name": "c"})
     stats = await manager.stats()
-    assert stats.by_status == {"pending": 1, "running": 0, "completed": 2, "failed": 1}
+    assert stats.by_status == {"pending": 1, "running": 0, "retrying": 0, "completed": 2, "failed": 1}
     assert {(c.task, c.completed, c.failed, c.pending) for c in stats.by_task} == {("boom", 0, 1, 0), ("greet", 2, 0, 1)}
 
 
 def test_job_error_shape() -> None:
-    assert JobError("ValueError", "bad").as_dict() == {"type": "ValueError", "message": "bad", "traceback": None}
+    assert JobError("ValueError", "bad").as_dict() == {"type": "ValueError", "message": "bad", "traceback": None,
+                                                           "kind": "permanent"}

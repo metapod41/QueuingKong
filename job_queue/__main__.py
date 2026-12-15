@@ -3,6 +3,8 @@
     python -m job_queue tasks
     python -m job_queue submit demo.echo --payload '{"text": "hi"}' [--priority high]
     python -m job_queue worker --name worker-1 [--queue default] [--concurrency 4] [--processes 1]
+    python -m job_queue dead-letters
+    python -m job_queue requeue <job id> | discard <job id>
     python -m job_queue workers
     python -m job_queue worker-control <worker id> pause|resume|drain
     python -m job_queue job <job id>
@@ -27,7 +29,7 @@ from job_queue.broker import StreamBroker, create_queue_redis
 from job_queue.config import QueueSettings
 from job_queue.inspection import QueueInspector
 from job_queue.jobs import JobStatus, JobView
-from job_queue.manager import QueueManager
+from job_queue.manager import EnqueueFailed, NotRequeueable, QueueManager
 from job_queue.messages import PRIORITIES
 from job_queue.registry import default_registry, load_task_modules
 from job_queue.serve import serve
@@ -38,7 +40,7 @@ from job_queue.workers import WORKER_ID, WorkerRegistry
 
 logger = logging.getLogger("job_queue.cli")
 
-JOB_COMMANDS = {"submit", "job", "jobs"}
+JOB_COMMANDS = {"submit", "job", "jobs", "dead-letters", "requeue", "discard"}
 
 
 def _print(data) -> None:  # noqa: ANN001
@@ -84,6 +86,19 @@ async def _main(args: argparse.Namespace, settings: QueueSettings) -> int:
                 print(f"job {args.job_id} not found", file=sys.stderr)
                 return 1
             _print(JobView.of(job).model_dump(mode="json"))
+        elif args.command in ("requeue", "discard"):
+            try:
+                job = await getattr(manager, args.command)(args.job_id)
+            except (NotRequeueable, EnqueueFailed) as exc:
+                print(exc, file=sys.stderr)
+                return 1
+            if job is None:
+                print(f"job {args.job_id} not found (or not in the dead-letter queue)", file=sys.stderr)
+                return 1
+            _print(JobView.of(job).model_dump(mode="json"))
+        elif args.command == "dead-letters":
+            items, _ = await manager.list(JobQuery(dead_lettered=True, limit=args.count))
+            _print([JobView.of(j).model_dump(mode="json") for j in items])
         elif args.command == "jobs":
             items, _ = await manager.list(JobQuery(status=JobStatus(args.status) if args.status else None,
                                                    limit=args.count))
@@ -132,6 +147,10 @@ def main(argv: list[str] | None = None) -> int:
 
     job = commands.add_parser("job", help="show one job")
     job.add_argument("job_id")
+    for name, text in (("requeue", "run a failed job again"), ("discard", "drop a job from the dead-letter queue")):
+        commands.add_parser(name, help=text).add_argument("job_id")
+    dead = commands.add_parser("dead-letters", help="jobs that failed for good")
+    dead.add_argument("--count", type=int, default=20)
     jobs = commands.add_parser("jobs", help="list recent jobs")
     jobs.add_argument("--status", choices=[s.value for s in JobStatus])
     jobs.add_argument("--count", type=int, default=20)

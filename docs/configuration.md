@@ -156,6 +156,11 @@ Read by the gateway (the producer) and by every consumer process, so they always
 | `QUEUE_DATABASE_URL` | unset | Database holding job records, for workers and the CLI: the same database as `GATEWAY_DATABASE_URL` (the gateway itself uses its own setting). Job commands refuse to run without it. |
 | `QUEUE_DEFAULT_TASK_TIMEOUT_SECONDS` | `300` | Timeout for tasks that don't set `timeout_seconds`. |
 | `QUEUE_MAX_RESULT_BYTES` | `65536` | Largest stored task result (JSON). Larger results are replaced by a note; the job still completes. |
+| `QUEUE_DEFAULT_MAX_ATTEMPTS` | `3` (1–100) | Attempts (the first included) for tasks without their own `RetryPolicy`. `1` turns retries off by default. |
+| `QUEUE_RETRY_BASE_SECONDS` | `2` | Delay before the first retry for those tasks; doubles each time, with jitter. |
+| `QUEUE_RETRY_MAX_SECONDS` | `300` | Longest such delay. |
+| `QUEUE_RETRY_POLL_SECONDS` | `1` | How often each worker moves due retries into the queue (the precision of retry times). |
+| `QUEUE_MAX_INTERRUPTIONS` | `5` | Times a job may be cut off by a dying or stopping worker before it is dead-lettered as `worker_lost`. |
 | `QUEUE_WORKER_CONCURRENCY` | `4` (1–1000) | Jobs one worker process runs at once (overridden by `worker --concurrency`). |
 | `QUEUE_WORKER_HEARTBEAT_SECONDS` | `5` | How often a worker renews its name lock, publishes its status and checks for commands. Also the delay before a command applies. |
 | `QUEUE_WORKER_STALE_AFTER_SECONDS` | `15` | A worker silent for this long is reported `stale`, and its name may be taken by a replacement. Must exceed the heartbeat interval. |

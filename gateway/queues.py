@@ -13,7 +13,7 @@ from gateway.auth.dependencies import require_roles
 from gateway.auth.models import Role
 from gateway.rate_limiting.dependencies import RateLimited
 from job_queue.config import QUEUE_NAME
-from job_queue.inspection import MalformedEntry, PendingMessage, QueuedMessage, QueueInspector, QueueStats
+from job_queue.inspection import DelayedMessage, MalformedEntry, PendingMessage, QueuedMessage, QueueInspector, QueueStats
 from job_queue.messages import PRIORITIES
 
 QueueName = Annotated[str, Path(pattern=QUEUE_NAME.pattern, max_length=48)]
@@ -69,6 +69,11 @@ async def pending(
     queue: QueueName, request: Request, count: Count = 50, priority: Lane = "normal"
 ) -> list[PendingMessage]:
     return await _inspect(_inspector(request, queue).pending(queue, count, priority))
+
+
+@admin_router.get("/{queue}/delayed", response_model=list[DelayedMessage], summary="Retries waiting for their time")
+async def delayed(queue: QueueName, request: Request, count: Count = 20) -> list[DelayedMessage]:
+    return await _inspect(_inspector(request, queue).delayed(queue, count))
 
 
 @admin_router.get("/{queue}/malformed", response_model=list[MalformedEntry], summary="Quarantined messages")

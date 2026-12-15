@@ -10,26 +10,29 @@ For each message (one at a time, highest priority lane first):
    twice are the task's business (idempotency, Brick 15).
 3. Unknown task name, or a payload the task's model rejects: FAILED (these
    can never succeed, so running or retrying is pointless).
-4. PENDING (or RUNNING after a worker died) -> RUNNING, attempts + 1.
-5. Call the task under a timeout. Return value -> COMPLETED with the result;
-   exception or timeout -> FAILED with the error type, message and a
-   truncated traceback (credentials masked).
+4. PENDING or RETRYING (or RUNNING after a worker died) -> RUNNING, attempts + 1.
+   A job interrupted too many times is failed instead of run: it may be what
+   kills the workers.
+5. Call the task under a timeout. Return value -> COMPLETED with the result.
+   Exception or timeout: classified by the task's retry policy
+   (``retry.py``). Transient with attempts left -> RETRYING, and the message is
+   replaced by a delayed copy; otherwise FAILED and dead-lettered. The error
+   type, message and a truncated traceback are kept (credentials masked).
 6. The message is acknowledged once the outcome is recorded. If recording
    fails (database down), the message stays pending and runs again later.
 
 A shutdown mid-task (cancellation) records nothing: the job stays RUNNING
 and its message pending, so it is delivered again and restarts.
 
-Sequential and single-process here; concurrent worker fleets are Brick 12,
-retries Brick 13.
+Sequential and single-process here; ``worker.py`` adds concurrency and fleets.
 """
 
 import asyncio
 import json
 import logging
 import traceback
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import ValidationError
@@ -37,10 +40,10 @@ from pydantic_core import to_jsonable_python
 
 from core.redaction import redact_text
 from job_queue.broker import StreamBroker
-from job_queue.consumer import QueueConsumer, RejectMessage
-from job_queue.jobs import JobError
+from job_queue.consumer import QueueConsumer, RejectMessage, RetryLater
+from job_queue.jobs import Job, JobError, JobStatus
 from job_queue.messages import PRIORITIES, Message
-from job_queue.registry import JobContext, TaskRegistry, UnknownTaskError
+from job_queue.registry import JobContext, TaskDefinition, TaskRegistry, UnknownTaskError
 from job_queue.store import JobStore
 
 logger = logging.getLogger(__name__)
@@ -49,7 +52,8 @@ logger = logging.getLogger(__name__)
 @dataclass
 class RunnerStats:
     completed: int = 0
-    failed: int = 0
+    failed: int = 0  # gave up (dead-lettered)
+    retried: int = 0  # failed attempts that will be retried
     duplicates: int = 0  # deliveries of jobs that had already finished
 
 
@@ -94,6 +98,11 @@ class JobRunner:
             self.stats.duplicates += 1
             logger.info("Job %s is already %s; skipping duplicate delivery", job.id, job.status.value)
             return
+        if job.status is JobStatus.RETRYING and message.retry < job.failures:
+            # The message of the attempt that failed, delivered again: its worker
+            # recorded the failure but died before scheduling the retry. Do that now.
+            remaining = (job.next_attempt_at - _now()).total_seconds() if job.next_attempt_at else 0.0
+            raise RetryLater(message.model_copy(update={"retry": job.failures}), max(remaining, 0.0))
 
         try:
             task = self.registry.get(job.task)
@@ -111,8 +120,13 @@ class JobRunner:
         if running is None:  # another process finished it in the meantime
             self.stats.duplicates += 1
             return
-        if running.attempts > 1:
-            logger.warning("Job %s restarted (attempt %d): a previous attempt did not finish", job.id, running.attempts)
+        interruptions = running.attempts - 1 - running.failures  # started, but neither failed nor finished
+        if interruptions > self.settings.max_interruptions:
+            await self._fail(job.id, JobError("worker_lost", f"interrupted {interruptions} times without finishing"))
+            return
+        if interruptions:
+            logger.warning("Job %s restarted (attempt %d): %d earlier attempt(s) did not finish",
+                           job.id, running.attempts, interruptions)
 
         context = JobContext(
             job_id=job.id, task=job.task, queue=job.queue, priority=job.priority, attempt=running.attempts,
@@ -122,11 +136,13 @@ class JobRunner:
         timeout = task.timeout_seconds or self.settings.default_task_timeout_seconds
         self.active.add(job.id)
         try:
-            await self._invoke(job, task, args, timeout)
+            await self._invoke(running, task, args, timeout, message)
         finally:
             self.active.discard(job.id)
 
-    async def _invoke(self, job, task, args: tuple, timeout: float) -> None:  # noqa: ANN001
+    async def _invoke(
+        self, job: Job, task: TaskDefinition, args: tuple, timeout: float, message: Message
+    ) -> None:
         try:
             async with asyncio.timeout(timeout) as deadline:
                 if task.is_async:
@@ -136,29 +152,58 @@ class JobRunner:
                     # timeout stops waiting for it but can't stop the thread itself.
                     result = await asyncio.to_thread(task.func, *args)
         except TimeoutError as exc:
-            if deadline.expired():
-                await self._fail(job.id, JobError("TimeoutError", f"task exceeded its {timeout:g}s timeout"))
-            else:  # the task's own TimeoutError (e.g. from an HTTP client)
-                await self._fail(job.id, _error(exc))
+            # Either our deadline, or the task's own TimeoutError (e.g. an HTTP client).
+            error = (
+                JobError("TimeoutError", f"task exceeded its {timeout:g}s timeout")
+                if deadline.expired() else _error(exc)
+            )
+            await self._attempt_failed(job, task, message, exc, error)
             return
         except Exception as exc:
-            await self._fail(job.id, _error(exc))
+            await self._attempt_failed(job, task, message, exc, _error(exc))
             return
 
         await self.store.mark_completed(job.id, self._storable(result, job.id), _now())
         self.stats.completed += 1
         logger.info("Job %s (%s) completed", job.id, job.task)
 
+    async def _attempt_failed(
+        self, job: Job, task: TaskDefinition, message: Message, exc: Exception, error: JobError
+    ) -> None:
+        """Retry later (raises RetryLater) or give up."""
+        policy = task.retry_policy(self.settings)
+        error = replace(error, kind=policy.classify(exc))
+        failures = job.failures + 1
+        if error.kind == "permanent" or failures >= job.max_attempts:
+            await self._fail(job.id, error)
+            return
+        delay = policy.delay(failures, exc)
+        now = _now()
+        # Recorded first, then scheduled. If we die in between, the message is
+        # still pending and execute() schedules the retry when it is redelivered.
+        if await self.store.mark_retrying(job.id, error, now, now + timedelta(seconds=delay)) is None:
+            self.stats.duplicates += 1  # another process moved the job on
+            return
+        self.stats.retried += 1
+        logger.warning("Job %s failed (%d/%d): %s: %s; retrying in %.1fs",
+                       job.id, failures, job.max_attempts, error.type, error.message, delay)
+        raise RetryLater(message.model_copy(update={"retry": failures}), delay)
+
     async def _fail(self, job_id: str, error: JobError) -> None:
-        await self.store.mark_failed(job_id, error, _now())
+        if await self.store.mark_failed(job_id, error, _now(), dead_letter=True) is None:
+            self.stats.duplicates += 1
+            return
         self.stats.failed += 1
-        logger.warning("Job %s failed: %s: %s", job_id, error.type, error.message)
+        logger.warning("Job %s failed for good (%s): %s: %s", job_id, error.kind, error.type, error.message)
 
     def _storable(self, result: Any, job_id: str) -> Any:
         """A JSON-safe, size-limited result. Storage problems never change the job's outcome."""
         try:
             value = to_jsonable_python(result)
-            size = len(json.dumps(value).encode())
+            text = json.dumps(value)
+            size = len(text.encode())
+            if "\\u0000" in text:
+                raise ValueError("contains NUL")  # PostgreSQL's jsonb can't store it
         except (TypeError, ValueError):
             logger.warning("Job %s returned a result that isn't JSON-serialisable; not stored", job_id)
             return {"_omitted": "result is not JSON-serialisable"}
@@ -169,5 +214,7 @@ class JobRunner:
 
 
 def _error(exc: BaseException) -> JobError:
-    trace = redact_text("".join(traceback.format_exception(exc)))
-    return JobError(type(exc).__name__, redact_text(str(exc))[:1000], trace[-4000:])
+    # PostgreSQL text can't hold NUL characters; an error that can't be stored
+    # would leave the job stuck.
+    trace = redact_text("".join(traceback.format_exception(exc))).replace("\x00", "")
+    return JobError(type(exc).__name__[:200], redact_text(str(exc)).replace("\x00", "")[:1000], trace[-4000:])

@@ -275,6 +275,11 @@ def test_secrets_are_removed_from_text(text, secret) -> None:
     assert REDACTED in cleaned
 
 
+def test_redacting_twice_changes_nothing() -> None:
+    once = redact_text("password=hunter2, {token=abc} Bearer xyz")
+    assert redact_text(once) == once
+
+
 def test_ordinary_text_is_untouched() -> None:
     text = "GET /api/users/42?page=2 returned 200 in 12ms (monkey=banana)"
     assert redact_text(text) == text

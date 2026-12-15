@@ -35,7 +35,7 @@ from redis.exceptions import RedisError
 from core.request_context import current_correlation_id
 from job_queue.broker import QueueFull, StreamBroker
 from job_queue.ids import new_job_id
-from job_queue.jobs import Job, JobError, JobStatus
+from job_queue.jobs import Job, JobError, JobFailure, JobStatus
 from job_queue.messages import Message, MessageTooLarge, Priority, encode
 from job_queue.registry import TaskRegistry
 from job_queue.store import JobQuery, JobStats, JobStore
@@ -51,6 +51,14 @@ class TaskNotAllowed(PermissionError):
 
 class QueueNotConfigured(LookupError):
     pass
+
+
+class NotRequeueable(Exception):
+    """Only failed jobs can be requeued."""
+
+    def __init__(self, job: Job) -> None:
+        super().__init__(f"job {job.id} is {job.status.value}; only failed jobs can be requeued")
+        self.job = job
 
 
 class EnqueueFailed(Exception):
@@ -98,26 +106,66 @@ class QueueManager:
             id=new_job_id(), task=task.name, queue=task.queue, priority=priority or task.priority,
             status=JobStatus.PENDING, payload=normalized, created_at=datetime.now(UTC),
             submitted_by=submitted_by, correlation_id=correlation_id or current_correlation_id(),
+            max_attempts=task.retry_policy(self.broker.settings).max_attempts,
         )
+        message = self._message(job)  # raises MessageTooLarge before anything is written
+        job = await self.store.create(job)
+        await self._publish(job, message, dead_letter=False)
+        logger.info("Queued job %s (%s) on %s/%s", job.id, job.task, job.queue, job.priority)
+        return job
+
+    def _message(self, job: Job) -> Message:
         message = Message.new(
             job.task, job.payload, queue=job.queue, priority=job.priority, message_id=job.id,
-            correlation_id=job.correlation_id, submitted_by=str(submitted_by) if submitted_by else None,
+            correlation_id=job.correlation_id, submitted_by=str(job.submitted_by) if job.submitted_by else None,
         )
-        # Check the size before writing anything, so an oversized job leaves no row behind.
-        encode(message, self.broker.settings.max_message_bytes)  # raises MessageTooLarge
+        # A few bytes are reserved for the retry counter, so a retried message
+        # can never outgrow the limit.
+        encode(message, self.broker.settings.max_message_bytes - 8)
+        return message
 
-        job = await self.store.create(job)
+    async def _publish(self, job: Job, message: Message, *, dead_letter: bool) -> None:
         try:
             await self.broker.publish(message)
         except (QueueFull, RedisError, OSError) as exc:
             failed = await self.store.mark_failed(
-                job.id, JobError("enqueue_failed", f"could not be queued: {type(exc).__name__}"),
-                datetime.now(UTC),
+                job.id, JobError("enqueue_failed", f"could not be queued: {type(exc).__name__}", kind="transient"),
+                datetime.now(UTC), dead_letter=dead_letter,
             )
             logger.warning("Job %s (%s) could not be queued: %s", job.id, job.task, type(exc).__name__)
             raise EnqueueFailed(failed or job, exc) from exc
-        logger.info("Queued job %s (%s) on %s/%s", job.id, job.task, job.queue, job.priority)
-        return job
+
+    # --- Recovering failed jobs (Brick 13) ------------------------------------------------
+
+    async def requeue(self, job_id: str, payload: dict[str, Any] | None = None) -> Job | None:
+        """Give a failed job a fresh set of attempts, optionally with a corrected payload.
+
+        None if there is no such job. Raises NotRequeueable, UnknownTaskError,
+        ValidationError or MessageTooLarge (nothing changed), or EnqueueFailed
+        (the job is back in the dead-letter queue).
+        """
+        job = await self.store.get(job_id)
+        if job is None:
+            return None
+        if job.status is not JobStatus.FAILED:
+            raise NotRequeueable(job)
+        task = self.registry.get(job.task)
+        normalized = task.validate_payload(job.payload if payload is None else payload).model_dump(mode="json")
+        message = self._message(job.evolve(payload=normalized))
+        attempts = task.retry_policy(self.broker.settings).max_attempts
+        requeued = await self.store.requeue(job_id, normalized, attempts, datetime.now(UTC))
+        if requeued is None:  # someone else requeued it a moment ago
+            raise NotRequeueable(await self.store.get(job_id) or job)
+        await self._publish(requeued, message, dead_letter=True)
+        logger.info("Requeued job %s (%s), recovery %d", job.id, job.task, requeued.requeues)
+        return requeued
+
+    async def discard(self, job_id: str) -> Job | None:
+        """Take a job out of the dead-letter queue without running it (it stays FAILED)."""
+        return await self.store.discard(job_id, datetime.now(UTC))
+
+    async def failures(self, job_id: str) -> list[JobFailure]:
+        return await self.store.failures(job_id)
 
     async def get(self, job_id: str) -> Job | None:
         return await self.store.get(job_id)

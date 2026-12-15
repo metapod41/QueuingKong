@@ -55,6 +55,9 @@ class Message(BaseModel):
     submitted_by: str | None = None  # user id of the submitter, if any
     # Added in Brick 11 with a default, so version 1 envelopes without it stay valid.
     priority: Priority = "normal"
+    # Failures already recorded when this message was scheduled (Brick 13). Lets a
+    # worker tell the scheduled retry from an old message delivered again.
+    retry: int = Field(default=0, ge=0)
 
     @classmethod
     def new(

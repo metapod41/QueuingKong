@@ -5,6 +5,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-14
+
+Brick 13: retry mechanism and dead-letter queue.
+
+### Added
+- `RetryPolicy` per task (`@task(..., retry=...)`), `NO_RETRY`, `PermanentError`, `RetryableError(retry_after=...)`; failures classified as transient or permanent; exponential backoff with equal jitter.
+- `retrying` job status; waiting retries live in a Redis sorted set per queue and are moved back to their priority lane atomically by any worker.
+- `job_failures` table: every failed attempt, written in the same transaction as the status change. Migration `0004`.
+- Dead-letter queue (`jobs.dead_lettered_at`): jobs that fail permanently, use up their attempts, or are interrupted too often (`worker_lost`).
+- API: `/admin/dead-letters` (list, stats, requeue with an optional corrected payload, bulk requeue, discard; audited), `/jobs/{id}/failures`, `/admin/queues/{queue}/delayed`. CLI: `dead-letters`, `requeue`, `discard`. Demo task `demo.flaky`.
+- Settings: `QUEUE_DEFAULT_MAX_ATTEMPTS`, `QUEUE_RETRY_BASE_SECONDS`, `QUEUE_RETRY_MAX_SECONDS`, `QUEUE_RETRY_POLL_SECONDS`, `QUEUE_MAX_INTERRUPTIONS`.
+
+### Changed
+- **Failed jobs are retried by default** (3 attempts) when the error looks temporary. Tasks that must not run twice need `retry=NO_RETRY`.
+- Job errors include `kind`; job stats include `retrying`.
+
+### Fixed
+- A task error or result containing a NUL character could not be stored in PostgreSQL and left the job stuck.
+- Redacting already redacted text added a stray bracket.
+
 ## [0.12.0] - 2026-12-13
 
 Brick 12: distributed worker architecture.

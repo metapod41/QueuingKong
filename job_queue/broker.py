@@ -85,6 +85,40 @@ return 1
 """
 
 
+# Schedule a retry: acknowledge and delete the delivered message and add its
+# successor to the delayed set, all or nothing. Nothing is scheduled if the
+# message is no longer ours to acknowledge. Due times use Redis's clock.
+_RETRY_LATER = """
+if redis.call('XACK', KEYS[1], ARGV[1], ARGV[2]) == 0 then
+  return 0
+end
+redis.call('XDEL', KEYS[1], ARGV[2])
+local now = redis.call('TIME')
+local due = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) + tonumber(ARGV[3])
+redis.call('ZADD', KEYS[2], due, ARGV[4])
+return 1
+"""
+
+# Move due messages from the delayed set into their priority lanes. Atomic, so
+# any number of workers can run it at once without publishing a retry twice or
+# losing one. The length limit doesn't apply: these jobs were already accepted.
+# KEYS: delayed, high, normal, low. Members are "<priority>|<version>|<body>".
+_PROMOTE = """
+local now = redis.call('TIME')
+local ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ms, 'LIMIT', 0, ARGV[1])
+local lanes = {high = KEYS[2], normal = KEYS[3], low = KEYS[4]}
+for _, member in ipairs(due) do
+  local first = string.find(member, '|', 1, true)
+  local second = string.find(member, '|', first + 1, true)
+  local lane = lanes[string.sub(member, 1, first - 1)]
+  redis.call('XADD', lane, '*', 'v', string.sub(member, first + 1, second - 1), 'body', string.sub(member, second + 1))
+  redis.call('ZREM', KEYS[1], member)
+end
+return #due
+"""
+
+
 class QueueFull(Exception):
     def __init__(self, queue: str, limit: int) -> None:
         super().__init__(f"queue '{queue}' is full ({limit} messages)")
@@ -141,6 +175,8 @@ class StreamBroker:
         self._publish = redis.register_script(_PUBLISH)
         self._ack = redis.register_script(_ACK)
         self._quarantine = redis.register_script(_QUARANTINE)
+        self._retry_later = redis.register_script(_RETRY_LATER)
+        self._promote = redis.register_script(_PROMOTE)
         self._groups_ready: set[tuple[str, str]] = set()
 
     # --- Keys -----------------------------------------------------------------------------
@@ -151,6 +187,9 @@ class StreamBroker:
 
     def malformed_key(self, queue: str) -> str:
         return f"{self.settings.key_prefix}:{{{queue}}}:malformed"
+
+    def delayed_key(self, queue: str) -> str:
+        return f"{self.settings.key_prefix}:{{{queue}}}:delayed"
 
     # --- Setup ----------------------------------------------------------------------------
 
@@ -241,6 +280,22 @@ class StreamBroker:
     async def ack(self, queue: str, stream_id: str, priority: Priority = "normal") -> bool:
         """Acknowledge and delete. False if it wasn't pending (already acknowledged)."""
         return bool(await self._ack(keys=[self.stream_key(queue, priority)], args=[self.group, stream_id]))
+
+    async def retry_later(self, queue: str, entry: Entry, successor: Message, delay_seconds: float) -> bool:
+        """Replace a delivered message with ``successor``, due after the delay.
+
+        False if the message was no longer pending (nothing is scheduled then).
+        """
+        fields = encode(successor, self.settings.max_message_bytes + 64)  # the retry counter may add a few bytes
+        member = f"{successor.priority}|{fields['v']}|{fields['body']}"
+        keys = [self.stream_key(queue, entry.priority), self.delayed_key(queue)]
+        delay_ms = max(round(delay_seconds * 1000), 0)
+        return bool(await self._retry_later(keys=keys, args=[self.group, entry.stream_id, delay_ms, member]))
+
+    async def promote_due(self, queue: str, limit: int = 100) -> int:
+        """Queue the retries whose delay is over. Returns how many were moved."""
+        keys = [self.delayed_key(queue), *(self.stream_key(queue, p) for p in PRIORITIES)]
+        return int(await self._promote(keys=keys, args=[limit]))
 
     async def quarantine(self, queue: str, entry: Entry, *, reason: str, detail: str, consumer: str) -> bool:
         """Move a malformed entry to ``<queue>:malformed``. False if it wasn't pending."""

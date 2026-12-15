@@ -9,7 +9,7 @@ QueuingKong combines two systems:
 
 The core gateway and queue logic (routing, rate limiting, load balancing, circuit breaking, queueing, scheduling, worker coordination) is implemented in this repository rather than delegated to existing frameworks. FastAPI, Redis, PostgreSQL, Docker and Prometheus are used as supporting infrastructure.
 
-> **Status:** Brick 12 of 20 (distributed workers). The gateway authenticates callers, enforces RBAC and rate limits, load-balances, caches, tolerates failures, persists its state in PostgreSQL, controls its own concurrency, and records structured logs, usage analytics and an audit trail. Its job engine accepts typed jobs (`POST /jobs`), records them in PostgreSQL and queues them in Redis Streams by priority. Fleets of worker processes (one or many per machine, each running several jobs at once) share the queue, register themselves, heartbeat their health, and can be paused, resumed or drained through the admin API. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
+> **Status:** Brick 13 of 20 (retries and dead-letter queue). The gateway authenticates callers, enforces RBAC and rate limits, load-balances, caches, tolerates failures, persists its state in PostgreSQL, controls its own concurrency, and records structured logs, usage analytics and an audit trail. Its job engine accepts typed jobs (`POST /jobs`), records them in PostgreSQL and queues them in Redis Streams by priority. Fleets of worker processes (one or many per machine, each running several jobs at once) share the queue, register themselves, heartbeat their health, and can be paused, resumed or drained through the admin API. Temporary failures are retried with backoff; jobs that fail for good wait in a dead-letter queue for an administrator to requeue or discard. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
 
 ## Architecture (current)
 
@@ -164,5 +164,5 @@ QueuingKong/
 |---|---|
 | 1. Backend foundation & gateway | ✅ 1 Foundation · ✅ 2 Reverse proxy · ✅ 3 Auth · ✅ 4 Rate limiting · ✅ 5 Load balancing |
 | 2. Reliability | ✅ 6 Circuit breaker · ✅ 7 PostgreSQL · ✅ 8 Concurrency · ✅ 9 Analytics & logging |
-| 3. Job queue & workers | ✅ 10 Message queue · ✅ 11 Queue engine · ✅ 12 Workers · 13 Retries & DLQ · 14 Scheduling · 15 Reliability |
+| 3. Job queue & workers | ✅ 10 Message queue · ✅ 11 Queue engine · ✅ 12 Workers · ✅ 13 Retries & DLQ · 14 Scheduling · 15 Reliability |
 | 4. Production | 16 Docker · 17 Monitoring · 18 Testing & performance · 19 Security · 20 Deployment |

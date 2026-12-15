@@ -835,7 +835,7 @@ Streams give at-least-once delivery with acknowledgement, per-message bookkeepin
 |---|---|
 | Consumer crashes before or during the task | Message stays pending for that consumer name; delivered again when it restarts with the same name. (Taking it over from a consumer that never returns, by idle time, is Brick 15.) |
 | Consumer crashes after the task, before `XACK` | **The task runs twice.** Handlers must be idempotent (idempotency keys: Brick 15). |
-| Handler raises | Not acknowledged; stays pending with its delivery count (retries with backoff and a dead-letter queue: Brick 13). The consumer moves on to the next message. |
+| Handler raises | Not acknowledged; stays pending with its delivery count (job failures are handled by the runner: see Brick 13). The consumer moves on to the next message. |
 | Shutdown (Ctrl+C) mid-task | Task cancelled, not acknowledged, delivered again later. |
 | Redis unreachable | Producers get `503`; consumers log, back off and keep retrying. |
 | Redis itself loses data | Only as durable as Redis persistence: with AOF `everysec`, up to about a second of acknowledged writes can be lost on a crash. |
@@ -894,7 +894,10 @@ worker (python -m job_queue worker)
 | (new) | `pending` | Recorded at submission |
 | `pending` | `running` | A worker starts it |
 | `running` | `running` | Redelivered after a worker died mid-task (`attempts` + 1) |
-| `running` | `completed` / `failed` | The task returned / raised or timed out |
+| `running` | `completed` / `failed` | The task returned / failed for good |
+| `running` | `retrying` | A transient failure with attempts left (Brick 13) |
+| `retrying` | `running` | The delay is over |
+| `failed` | `pending` | An administrator requeued it |
 | `pending` | `failed` | Couldn't be queued, or can never run (unknown task, invalid payload) |
 
 - **Conditional transitions.** Every update has `WHERE status IN (allowed sources)` and `RETURNING`; a transition that matches no row changes nothing. Two workers finishing the same job: exactly one wins (tested with concurrent updates on PostgreSQL).
@@ -953,11 +956,70 @@ Only task *names* travel through Redis. A worker runs only functions its own dep
 
 Reclaiming a dead worker's pending messages (`XAUTOCLAIM` by idle time), visibility timeouts and fencing are Brick 15. Until then, a crashed worker's in-flight jobs run again only when a worker with the same name starts.
 
+## Retries and the dead-letter queue (Brick 13)
+
+```
+RUNNING --error--> classify
+   permanent (bad data, bug, PermanentError) ------------------------+
+   transient, attempts left                                          |
+      PostgreSQL: status = retrying, next_attempt_at, job_failures   |
+      Redis (one Lua script): XACK + XDEL + ZADD ...:delayed         |
+      ... delay ... every worker, each second: promote_due (Lua)     |
+      ZRANGEBYSCORE due -> XADD to its priority lane -> RUNNING      |
+   transient, attempts used up --------------------------------------+
+                                                                     v
+                        PostgreSQL, one UPDATE: status = failed, dead_lettered_at
+                        admin: fix the cause, then requeue (fresh attempts) or discard
+```
+
+### Deciding
+
+`job_queue/retry.py`. A task declares `retry=RetryPolicy(max_attempts, base_seconds, factor, max_seconds, jitter, retry_on, give_up_on)`; tasks without one use the `QUEUE_*` defaults (3 attempts, 2 s base). `NO_RETRY` means one attempt.
+
+| Order | Rule |
+|---|---|
+| 1 | The task says so: `PermanentError` is never retried; `RetryableError(retry_after=...)` is, optionally with its own delay |
+| 2 | The policy's `give_up_on` and `retry_on` exception types |
+| 3 | Defaults: errors that mean a bug or bad data (`ValueError`, `TypeError`, `LookupError`, ...) are permanent; everything else (connections, timeouts, unknown exceptions) is transient |
+
+The delay is `base * factor^(n-1)`, capped, with **equal jitter**: half fixed (a guaranteed pause), half random, so jobs that failed together don't return together.
+
+**Retrying repeats side effects.** Retries are on by default, so tasks must be idempotent or registered with `NO_RETRY`.
+
+### Waiting
+
+A waiting retry is in a sorted set (`qk:queue:{default}:delayed`, score = due time on Redis's clock), not in the stream and not in a worker's memory: it holds no slot, survives restarts, and blocks nobody. Every worker moves due retries into their lanes each `QUEUE_RETRY_POLL_SECONDS`; the move is one Lua script, so any number of workers can run it without publishing a retry twice. Promotion ignores the lane length limit, because the job was already accepted. If no worker is running, retries simply wait.
+
+### Crash safety
+
+The failure is committed to PostgreSQL first, then the retry is scheduled in Redis.
+
+| Crash | What happens |
+|---|---|
+| Before the database commit | Nothing recorded; the message is pending and the job runs again |
+| Between commit and scheduling | The message is still pending. On redelivery the job is `retrying` and the message's `retry` counter is behind the job's `failures`, so the runner schedules the missing retry instead of running early. (Redelivery needs a worker with the same name until Brick 15.) |
+| During scheduling | Not possible: acknowledge, delete and add-to-delayed are one script |
+
+The counter comparison, rather than comparing `next_attempt_at` with a worker's clock, keeps this correct under clock skew.
+
+**Interruptions are counted separately.** A worker that dies or shuts down mid-job doesn't use up a retry, but a job interrupted more than `QUEUE_MAX_INTERRUPTIONS` times is dead-lettered as `worker_lost` without running: it may be what kills the workers.
+
+### The dead-letter queue
+
+It is a set of rows (`jobs.dead_lettered_at IS NOT NULL`, with a partial index), not a Redis list. Dead-lettering is part of the `UPDATE` that records the final failure, so there is no second write that could be lost, nothing can be evicted, and it can be filtered and grouped with SQL.
+
+- Every failed attempt is kept in `job_failures` (attempt, round, worker, kind, error, traceback, next retry), written in the same transaction as the status change.
+- **Requeue** validates the (original or corrected) payload first, then moves `failed -> pending` with a conditional update, so of several simultaneous requeues one wins. The job gets a full set of attempts; `requeues` counts recoveries and the history stays. If publishing fails, the job goes back to the dead-letter queue.
+- **Discard** removes it from the queue; the job record stays `failed`.
+- Jobs refused at submission (`enqueue_failed`) are not dead-lettered: the client got a 503 and owns the retry.
+
+This differs from the quarantine stream (Brick 10), which holds messages that were never valid jobs.
+
 ## Planned evolution
 
 | Brick | Architectural change |
 |---|---|
-| 13–15 | Retries and dead-letter queue, scheduling, crash recovery, on top of the Brick 10-12 queue, job engine and workers |
+| 14–15 | Scheduling and crash recovery, on top of the Brick 10-13 queue, job engine, workers and retries |
 
 ## Naming note: no top-level `queue` package
 

@@ -276,6 +276,7 @@ Each event: `id`, `occurred_at`, `action`, `outcome`, `actor_user_id`, `actor_us
 | `user.create`, `user.update` | An admin creates a user or changes roles or the disabled flag |
 | `service.create`, `service.replace`, `service.delete` | The service registry changes (with the new definition) |
 | `cache.invalidate`, `block.remove`, `circuit.reset` | Traffic administration |
+| `job.requeue`, `job.requeue_many`, `job.discard` | Dead-letter recovery (a corrected payload is noted, not copied) |
 | `worker.pause`, `worker.resume`, `worker.drain`, `worker.remove` | Worker management |
 | `authorization.denied` | An authenticated caller without the role is refused (`403`) on the admin API |
 
@@ -284,25 +285,38 @@ Each event: `id`, `occurred_at`, `action`, `outcome`, `actor_user_id`, `actor_us
 
 | Method | Path | Auth | Success | Errors |
 |---|---|---|---|---|
-| `GET` | `/tasks` | any | `200` tasks you may submit: `name`, `description`, `queue`, `priority`, `timeout_seconds`, `roles`, `payload_schema` (JSON Schema) | `401` |
+| `GET` | `/tasks` | any | `200` tasks you may submit: `name`, `description`, `queue`, `priority`, `timeout_seconds`, `roles`, `max_attempts`, `payload_schema` (JSON Schema) | `401` |
 | `POST` | `/jobs` | any | `202` the job (`status: "pending"`), `Location: /jobs/{id}` | `401`; `403` the task requires a role you lack; `413` too large; `422` unknown task, invalid `priority`, or `Invalid payload for this task` (with field locations, never values); `503` queue full or queue Redis down: the job was recorded as `failed` (`enqueue_failed`), `details` = `{"job_id", "status"}`, `Retry-After: 5` |
 | `GET` | `/jobs/{id}` | any | `200` the job, if you submitted it (admins: any job) | `404` not found *or not yours* (ids can't be probed); `422` not a job id |
+| `GET` | `/jobs/{id}/failures` | any | `200` every failed attempt, oldest first: `attempt`, `round` (0, then +1 per requeue), `worker`, `kind`, `type`, `message`, `traceback`, `occurred_at`, `retry_at` | `404` |
 | `GET` | `/jobs` | any | `200` `{"items", "next_before_id"}`: your jobs, newest first. Filters: `status`, `task`; paging: `before_id`, `limit` (1-200, default 50) | `401`, `422` |
 
 Body: `{"task": "demo.echo", "payload": {"text": "hello"}, "priority": "high"}`. `priority` (`high`, `normal`, `low`) defaults to the task's; it selects the lane the job is queued in.
 
-A job: `id` (UUIDv7, 32 hex characters, time-ordered), `task`, `queue`, `priority`, `status` (`pending`, `running`, `completed`, `failed`), `payload` (as validated), `result` (the task's return value; `{"_omitted": ...}` if it wasn't JSON-serialisable or exceeded `QUEUE_MAX_RESULT_BYTES`), `error` (`type`, `message`, `traceback`; credentials masked), `attempts` (executions started), `worker`, `submitted_by`, `correlation_id`, `created_at`, `started_at`, `finished_at`, `duration_ms`.
+A job: `id` (UUIDv7, 32 hex characters, time-ordered), `task`, `queue`, `priority`, `status` (`pending`, `running`, `retrying`, `completed`, `failed`), `payload` (as validated), `result` (the task's return value; `{"_omitted": ...}` if it wasn't JSON-serialisable or exceeded `QUEUE_MAX_RESULT_BYTES`), `error` (`type`, `message`, `traceback`, `kind` = `transient`/`permanent`; credentials masked), `attempts` (executions started), `failures` (executions that failed), `max_attempts`, `next_attempt_at` (while `retrying`), `dead_lettered_at`, `requeues` (manual recoveries; `attempts` and `failures` restart at 0), `worker`, `submitted_by`, `correlation_id`, `created_at`, `started_at`, `finished_at`, `duration_ms`.
 
-Error `type`s recorded by the engine itself: `enqueue_failed`, `unknown_task` (the worker doesn't have the task), `invalid_payload` (the payload no longer matches the task's model), `TimeoutError` (the task's timeout expired); otherwise the exception class raised by the task.
+Error `type`s recorded by the engine itself: `enqueue_failed`, `unknown_task` (the worker doesn't have the task), `invalid_payload` (the payload no longer matches the task's model), `TimeoutError` (the task's timeout expired), `worker_lost` (interrupted too many times); otherwise the exception class raised by the task.
 
 Admin (`admin` role):
 
 | Method | Path | Response |
 |---|---|---|
 | `GET` | `/admin/jobs` | All jobs, newest first. Filters: `status`, `task`, `queue`, `submitted_by`; paging as above |
-| `GET` | `/admin/jobs/stats` | `by_status` (`{"pending": n, ...}`) and `by_task` (`[{task, pending, running, completed, failed}]`) |
+| `GET` | `/admin/jobs/stats` | `by_status` (`{"pending": n, ...}`) and `by_task` (`[{task, pending, running, retrying, completed, failed}]`) |
 | `GET` | `/admin/jobs/{id}` | Any job |
 
+
+### Admin: dead letters
+
+Jobs that failed for good. Requires the `admin` role.
+
+| Method | Path | Success | Errors |
+|---|---|---|---|
+| `GET` | `/admin/dead-letters` | `200` `{"items", "next_before_id"}`, newest first. Filters: `task`, `error_type`; paging as for `/jobs` | |
+| `GET` | `/admin/dead-letters/stats` | `200` `[{task, error_type, count, oldest, newest}]`, largest group first | |
+| `POST` | `/admin/dead-letters/{id}/requeue` | `202` the job, `pending` again with fresh attempts. Optional body `{"payload": {...}}` replaces the payload | `404`; `409` not failed, or its task is no longer registered; `413`; `422` payload invalid for the task; `503` could not be queued (still dead-lettered) |
+| `POST` | `/admin/dead-letters/requeue` | `202` `{"requeued": [ids], "skipped": {id: reason}}`. Body: `task` and/or `error_type` (at least one), `limit` (1-200, default 100) | `422` no filter |
+| `DELETE` | `/admin/dead-letters/{id}` | `204` discarded; the job record stays `failed` | `404` |
 
 ### Admin: workers
 
@@ -322,9 +336,10 @@ Admin role; `404` for queues not in `QUEUE_QUEUES`, `503` if the queue Redis is 
 | Method | Path | Response |
 |---|---|---|
 | `GET` | `/admin/queues` | Stats for every lane of every configured queue |
-| `GET` | `/admin/queues/{queue}?priority=normal` | `queue`, `priority`, `length` (waiting + in flight), `waiting`, `pending` (delivered, unacknowledged), `consumers` (`name`, `pending`, `idle_ms`), `oldest_waiting_age_seconds` (consumer lag), `oldest_pending_idle_ms`, `malformed`, `max_length` |
+| `GET` | `/admin/queues/{queue}?priority=normal` | `queue`, `priority`, `length` (waiting + in flight), `waiting`, `pending` (delivered, unacknowledged), `consumers` (`name`, `pending`, `idle_ms`), `oldest_waiting_age_seconds` (consumer lag), `oldest_pending_idle_ms`, `malformed`, `delayed` (retries waiting, whole queue), `max_length` |
 | `GET` | `/admin/queues/{queue}/messages?count=20&priority=normal` | Oldest messages without consuming them: `stream_id`, `enqueued_at`, `state` (`waiting`/`pending`), `message` (or `null` with `malformed_reason`) |
 | `GET` | `/admin/queues/{queue}/pending?count=50&priority=normal` | `stream_id`, `consumer`, `idle_ms`, `deliveries` |
+| `GET` | `/admin/queues/{queue}/delayed?count=20` | Retries waiting for their time, soonest first: `due_at`, `priority`, `message` |
 | `GET` | `/admin/queues/{queue}/malformed?count=20` | Quarantined entries, newest first: `reason`, `detail`, `original_id`, `consumer`, `quarantined_at`, `raw` (original fields, truncated, credentials masked) |
 
 ## User Service (`:8001`)

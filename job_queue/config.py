@@ -51,6 +51,16 @@ class QueueSettings(BaseSettings):
     default_task_timeout_seconds: float = Field(default=300.0, gt=0, le=86_400)
     max_result_bytes: int = Field(default=64 * 1024, ge=256, le=4 * 1024 * 1024)
 
+    # Retries (Brick 13): defaults for tasks registered without a RetryPolicy.
+    default_max_attempts: int = Field(default=3, ge=1, le=100)
+    retry_base_seconds: float = Field(default=2.0, ge=0, le=3600)
+    retry_max_seconds: float = Field(default=300.0, gt=0, le=86_400)
+    # How often workers move due retries back into the queue.
+    retry_poll_seconds: float = Field(default=1.0, gt=0, le=60)
+    # A job whose worker died (or was shut down) mid-run this many times goes to
+    # the dead-letter queue: it may be what kills the workers.
+    max_interruptions: int = Field(default=5, ge=0, le=100)
+
     # Workers (Brick 12).
     worker_concurrency: int = Field(default=4, ge=1, le=1000)  # jobs one worker process runs at once
     worker_heartbeat_seconds: float = Field(default=5.0, gt=0, le=300)
@@ -83,4 +93,6 @@ class QueueSettings(BaseSettings):
             raise ValueError("worker_stale_after_seconds must exceed worker_heartbeat_seconds")
         if self.worker_record_ttl_seconds < self.worker_stale_after_seconds:
             raise ValueError("worker_record_ttl_seconds must be at least worker_stale_after_seconds")
+        if self.retry_base_seconds > self.retry_max_seconds:
+            raise ValueError("retry_base_seconds cannot exceed retry_max_seconds")
         return self
