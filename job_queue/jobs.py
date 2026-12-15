@@ -2,19 +2,23 @@
 
 ::
 
+    SCHEDULED --(its time comes; the scheduler queues it)--> PENDING
     PENDING --(worker picks it up)--> RUNNING --(task returns)--> COMPLETED
     RUNNING --(transient failure, attempts left)--> RETRYING --(delay over)--> RUNNING
     RUNNING --(permanent failure, or attempts used up)--> FAILED (dead-lettered)
     RUNNING --(worker died; message redelivered)--> RUNNING (attempt + 1)
     PENDING --(could not be enqueued, or not runnable)--> FAILED
     FAILED --(an administrator requeues it)--> PENDING
+    SCHEDULED, PENDING, RETRYING --(cancelled)--> CANCELLED
+    RUNNING --(cancellation requested; the worker stops it)--> CANCELLED
 
-COMPLETED is final; FAILED only changes through a manual requeue. The job row
+COMPLETED and CANCELLED are final; FAILED only changes through a manual requeue. The job row
 in PostgreSQL is the source of truth for status; the Redis message only says
 "this job should run". Every transition is a conditional update ("... WHERE
 status IN (allowed sources)"), so two processes can't both move a job
 forward, and a message delivered again after the job finished is recognised
-and skipped. Cancellation is Brick 14.
+and skipped. That also makes cancelling a queued job a single update: its
+message stays in the queue and is skipped when a worker gets to it.
 """
 
 from dataclasses import dataclass, field, replace
@@ -30,25 +34,34 @@ from job_queue.retry import FailureKind
 
 
 class JobStatus(StrEnum):
+    SCHEDULED = "scheduled"  # waiting for its time (not in Redis yet)
     PENDING = "pending"
     RUNNING = "running"
     RETRYING = "retrying"  # failed, waiting for its next attempt
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
     @property
     def terminal(self) -> bool:
-        return self in (JobStatus.COMPLETED, JobStatus.FAILED)
+        return self in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED)
 
 
 # Which states each state may be entered from.
 ALLOWED_SOURCES: dict[JobStatus, frozenset[JobStatus]] = {
-    JobStatus.PENDING: frozenset({JobStatus.FAILED}),  # manual requeue
+    JobStatus.SCHEDULED: frozenset(),
+    JobStatus.PENDING: frozenset({JobStatus.FAILED}),  # manual requeue (promotion has its own update)
     # RUNNING again: redelivery after a worker died.
-    JobStatus.RUNNING: frozenset({JobStatus.PENDING, JobStatus.RUNNING, JobStatus.RETRYING}),
+    # From SCHEDULED: the scheduler queued the message but died before recording it.
+    JobStatus.RUNNING: frozenset(
+        {JobStatus.SCHEDULED, JobStatus.PENDING, JobStatus.RUNNING, JobStatus.RETRYING}
+    ),
     JobStatus.RETRYING: frozenset({JobStatus.RUNNING}),
     JobStatus.COMPLETED: frozenset({JobStatus.RUNNING}),
-    JobStatus.FAILED: frozenset({JobStatus.PENDING, JobStatus.RUNNING, JobStatus.RETRYING}),
+    JobStatus.FAILED: frozenset(
+        {JobStatus.SCHEDULED, JobStatus.PENDING, JobStatus.RUNNING, JobStatus.RETRYING}
+    ),
+    JobStatus.CANCELLED: frozenset({JobStatus.SCHEDULED, JobStatus.PENDING, JobStatus.RUNNING, JobStatus.RETRYING}),
 }
 
 
@@ -94,6 +107,9 @@ class Job:
     next_attempt_at: datetime | None = None  # while RETRYING
     dead_lettered_at: datetime | None = None  # set while in the dead-letter queue
     requeues: int = 0  # manual recoveries
+    scheduled_for: datetime | None = None  # when it was meant to run; None: immediately
+    schedule_id: str | None = None  # the recurring schedule that created it
+    cancel_requested_at: datetime | None = None  # while RUNNING: asked to stop
     worker: str | None = None  # consumer name of the last worker to run it
     started_at: datetime | None = None
     finished_at: datetime | None = None
@@ -128,6 +144,9 @@ class JobView(BaseModel):
     next_attempt_at: datetime | None
     dead_lettered_at: datetime | None
     requeues: int
+    scheduled_for: datetime | None
+    schedule_id: str | None
+    cancel_requested_at: datetime | None
     worker: str | None
     submitted_by: UUID | None
     correlation_id: str | None
@@ -143,6 +162,7 @@ class JobView(BaseModel):
             payload=job.payload, result=job.result, error=job.error, attempts=job.attempts, worker=job.worker,
             failures=job.failures, max_attempts=job.max_attempts, next_attempt_at=job.next_attempt_at,
             dead_lettered_at=job.dead_lettered_at, requeues=job.requeues,
+            scheduled_for=job.scheduled_for, schedule_id=job.schedule_id, cancel_requested_at=job.cancel_requested_at,
             submitted_by=job.submitted_by, correlation_id=job.correlation_id, created_at=job.created_at,
             started_at=job.started_at, finished_at=job.finished_at, duration_ms=job.duration_ms,
         )

@@ -358,7 +358,8 @@ async def test_stats_count_jobs_by_status_and_task(engine) -> None:
     await _drain(runner)
     await manager.submit("greet", {"name": "c"})
     stats = await manager.stats()
-    assert stats.by_status == {"pending": 1, "running": 0, "retrying": 0, "completed": 2, "failed": 1}
+    assert stats.by_status == {
+        "scheduled": 0, "pending": 1, "running": 0, "retrying": 0, "completed": 2, "failed": 1, "cancelled": 0}
     assert {(c.task, c.completed, c.failed, c.pending) for c in stats.by_task} == {("boom", 0, 1, 0), ("greet", 2, 0, 1)}
 
 

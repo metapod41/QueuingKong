@@ -9,8 +9,8 @@ Why Streams (compared in docs/architecture.md):
   be built by hand.
 * **Pub/Sub** keeps nothing: a message sent while no subscriber is listening
   is lost. Fine for notifications, wrong for jobs.
-* **Sorted sets** order by score, which suits delayed and scheduled jobs
-  (Brick 14), not a FIFO work queue on their own.
+* **Sorted sets** order by score, which suits "what is due?" (waiting retries
+  use one), not a FIFO work queue on their own.
 * **Streams with a consumer group** give everything a work queue needs
   natively: append-only FIFO log, each message delivered to one consumer of
   the group, a *pending entries list* (PEL) of delivered-but-unacknowledged
@@ -37,6 +37,7 @@ stream would trim by the slowest group instead.
 """
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -58,6 +59,23 @@ if limit > 0 and redis.call('XLEN', KEYS[1]) >= limit then
   return false
 end
 return redis.call('XADD', KEYS[1], '*', unpack(ARGV, 2))
+"""
+
+# The same for a scheduled job, at most once per job: a marker key records the
+# publication in the same atomic step. A scheduler that published a job and died
+# before recording that in the database would otherwise publish it again.
+_PUBLISH_ONCE = """
+local published = redis.call('GET', KEYS[2])
+if published then
+  return published
+end
+local limit = tonumber(ARGV[1])
+if limit > 0 and redis.call('XLEN', KEYS[1]) >= limit then
+  return false
+end
+local id = redis.call('XADD', KEYS[1], '*', unpack(ARGV, 3))
+redis.call('SET', KEYS[2], id, 'PX', ARGV[2])
+return id
 """
 
 # Acknowledge, and delete only if *this* call acknowledged it. A second ack of
@@ -119,6 +137,10 @@ return #due
 """
 
 
+# Markers are deleted once the database agrees; this only limits forgotten ones.
+_MARKER_TTL_MS = 7 * 86_400 * 1000
+
+
 class QueueFull(Exception):
     def __init__(self, queue: str, limit: int) -> None:
         super().__init__(f"queue '{queue}' is full ({limit} messages)")
@@ -173,6 +195,7 @@ class StreamBroker:
         self.settings = settings
         self.group = settings.consumer_group
         self._publish = redis.register_script(_PUBLISH)
+        self._publish_once = redis.register_script(_PUBLISH_ONCE)
         self._ack = redis.register_script(_ACK)
         self._quarantine = redis.register_script(_QUARANTINE)
         self._retry_later = redis.register_script(_RETRY_LATER)
@@ -190,6 +213,9 @@ class StreamBroker:
 
     def delayed_key(self, queue: str) -> str:
         return f"{self.settings.key_prefix}:{{{queue}}}:delayed"
+
+    def marker_key(self, queue: str, message_id: str) -> str:
+        return f"{self.settings.key_prefix}:{{{queue}}}:published:{message_id}"
 
     # --- Setup ----------------------------------------------------------------------------
 
@@ -228,6 +254,26 @@ class StreamBroker:
         if stream_id is None:
             raise QueueFull(message.queue, self.settings.max_length)
         return _str(stream_id)
+
+    async def publish_once(self, message: Message) -> str:
+        """Like :meth:`publish`, but publishing the same message id again changes nothing."""
+        fields = encode(message, self.settings.max_message_bytes)
+        await self.ensure_group(message.queue, message.priority)
+        args: list[Any] = [self.settings.max_length, _MARKER_TTL_MS]
+        for name, value in fields.items():
+            args += [name, value]
+        keys = [self.stream_key(message.queue, message.priority), self.marker_key(message.queue, message.id)]
+        stream_id = await self._publish_once(keys=keys, args=args)
+        if stream_id is None:
+            raise QueueFull(message.queue, self.settings.max_length)
+        return _str(stream_id)
+
+    async def forget_published(self, jobs: Iterable[tuple[str, str]]) -> None:
+        """Delete the markers of (queue, message id) pairs whose publication is recorded."""
+        async with self.redis.pipeline(transaction=False) as pipe:
+            for queue, message_id in jobs:
+                pipe.delete(self.marker_key(queue, message_id))
+            await pipe.execute()
 
     # --- Consuming ------------------------------------------------------------------------
 

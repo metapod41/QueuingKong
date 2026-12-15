@@ -20,13 +20,16 @@ is chosen so the failure modes are visible and safe:
   visible (``status=pending`` and old) but never runs. A transactional outbox,
   or a reconciler that re-publishes stale PENDING jobs, closes this gap
   (Brick 15).
+* Jobs for later (``run_at``) are only written to PostgreSQL. A scheduler process
+  queues them when their time comes (``scheduler.py``), so accepting them
+  doesn't need Redis at all.
 * The reverse order (publish first) would let a worker pick up a job whose
   row doesn't exist yet.
 """
 
 import logging
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -37,7 +40,7 @@ from job_queue.broker import QueueFull, StreamBroker
 from job_queue.ids import new_job_id
 from job_queue.jobs import Job, JobError, JobFailure, JobStatus
 from job_queue.messages import Message, MessageTooLarge, Priority, encode
-from job_queue.registry import TaskRegistry
+from job_queue.registry import TaskDefinition, TaskRegistry
 from job_queue.store import JobQuery, JobStats, JobStore
 
 logger = logging.getLogger(__name__)
@@ -58,6 +61,18 @@ class NotRequeueable(Exception):
 
     def __init__(self, job: Job) -> None:
         super().__init__(f"job {job.id} is {job.status.value}; only failed jobs can be requeued")
+        self.job = job
+
+
+class InvalidRunTime(ValueError):
+    pass
+
+
+class NotCancellable(Exception):
+    """The job already ended."""
+
+    def __init__(self, job: Job) -> None:
+        super().__init__(f"job {job.id} is already {job.status.value}")
         self.job = job
 
 
@@ -89,32 +104,55 @@ class QueueManager:
         submitted_by: UUID | None = None,
         caller_roles: Iterable[str] | None = None,
         correlation_id: str | None = None,
+        run_at: datetime | None = None,
     ) -> Job:
-        """Validate, record and enqueue a job.
+        """Validate, record and enqueue a job, or record it for ``run_at``.
 
-        Raises UnknownTaskError, TaskNotAllowed, pydantic.ValidationError,
+        Raises UnknownTaskError, InvalidRunTime, TaskNotAllowed, pydantic.ValidationError,
         QueueNotConfigured, MessageTooLarge, or EnqueueFailed.
         ``caller_roles=None`` skips the role check (trusted callers such as the CLI).
         """
+        task, normalized = self.check(task_name, payload, caller_roles)
+        now = datetime.now(UTC)
+        later = run_at is not None and self._check_run_time(run_at, now)
+        job = Job(
+            id=new_job_id(), task=task.name, queue=task.queue, priority=priority or task.priority,
+            status=JobStatus.SCHEDULED if later else JobStatus.PENDING, payload=normalized, created_at=now,
+            scheduled_for=run_at,
+            submitted_by=submitted_by, correlation_id=correlation_id or current_correlation_id(),
+            max_attempts=task.retry_policy(self.broker.settings).max_attempts,
+        )
+        message = self.message(job)  # raises MessageTooLarge before anything is written
+        job = await self.store.create(job)
+        if later:
+            logger.info("Scheduled job %s (%s) for %s", job.id, job.task, run_at.isoformat())
+            return job
+        await self._publish(job, message, dead_letter=False)
+        logger.info("Queued job %s (%s) on %s/%s", job.id, job.task, job.queue, job.priority)
+        return job
+
+    def check(
+        self, task_name: str, payload: dict[str, Any] | None, caller_roles: Iterable[str] | None
+    ) -> tuple[TaskDefinition, dict[str, Any]]:
+        """The task and the normalised payload, if this caller may submit it."""
         task = self.registry.get(task_name)
         if task.roles and caller_roles is not None and not task.roles & set(caller_roles):
             raise TaskNotAllowed(task_name)
         if task.queue not in self.broker.settings.queues:
             raise QueueNotConfigured(f"task '{task_name}' uses queue '{task.queue}', which is not configured")
-        normalized = task.validate_payload(payload or {}).model_dump(mode="json")
-        job = Job(
-            id=new_job_id(), task=task.name, queue=task.queue, priority=priority or task.priority,
-            status=JobStatus.PENDING, payload=normalized, created_at=datetime.now(UTC),
-            submitted_by=submitted_by, correlation_id=correlation_id or current_correlation_id(),
-            max_attempts=task.retry_policy(self.broker.settings).max_attempts,
-        )
-        message = self._message(job)  # raises MessageTooLarge before anything is written
-        job = await self.store.create(job)
-        await self._publish(job, message, dead_letter=False)
-        logger.info("Queued job %s (%s) on %s/%s", job.id, job.task, job.queue, job.priority)
-        return job
+        return task, task.validate_payload(payload or {}).model_dump(mode="json")
 
-    def _message(self, job: Job) -> Message:
+    def _check_run_time(self, run_at: datetime, now: datetime) -> bool:
+        """Whether the job has to wait. A time clearly in the past is refused: it is
+        usually a time zone mistake, and running at once would hide it."""
+        if run_at < now - timedelta(seconds=60):
+            raise InvalidRunTime("run_at is in the past")
+        limit = self.broker.settings.schedule_max_ahead_days
+        if run_at > now + timedelta(days=limit):
+            raise InvalidRunTime(f"run_at is more than {limit} days ahead")
+        return run_at > now
+
+    def message(self, job: Job) -> Message:
         message = Message.new(
             job.task, job.payload, queue=job.queue, priority=job.priority, message_id=job.id,
             correlation_id=job.correlation_id, submitted_by=str(job.submitted_by) if job.submitted_by else None,
@@ -151,7 +189,7 @@ class QueueManager:
             raise NotRequeueable(job)
         task = self.registry.get(job.task)
         normalized = task.validate_payload(job.payload if payload is None else payload).model_dump(mode="json")
-        message = self._message(job.evolve(payload=normalized))
+        message = self.message(job.evolve(payload=normalized))
         attempts = task.retry_policy(self.broker.settings).max_attempts
         requeued = await self.store.requeue(job_id, normalized, attempts, datetime.now(UTC))
         if requeued is None:  # someone else requeued it a moment ago
@@ -163,6 +201,20 @@ class QueueManager:
     async def discard(self, job_id: str) -> Job | None:
         """Take a job out of the dead-letter queue without running it (it stays FAILED)."""
         return await self.store.discard(job_id, datetime.now(UTC))
+
+    async def cancel(self, job_id: str) -> Job | None:
+        """Cancel a waiting job at once; ask a running one to stop. None if there is no such job.
+
+        The returned job is CANCELLED, or still RUNNING with
+        ``cancel_requested_at`` set. Cancelling twice is fine. Raises
+        NotCancellable if it completed or failed.
+        """
+        job = await self.store.request_cancel(job_id, datetime.now(UTC))
+        if job is None:
+            job = await self.store.get(job_id)
+            if job is not None and job.status is not JobStatus.CANCELLED:
+                raise NotCancellable(job)
+        return job
 
     async def failures(self, job_id: str) -> list[JobFailure]:
         return await self.store.failures(job_id)
@@ -177,4 +229,4 @@ class QueueManager:
         return await self.store.stats(submitted_by=submitted_by)
 
 
-__all__ = ["EnqueueFailed", "MessageTooLarge", "QueueManager", "QueueNotConfigured", "TaskNotAllowed"]
+__all__ = ["EnqueueFailed", "InvalidRunTime", "MessageTooLarge", "NotCancellable", "QueueManager", "QueueNotConfigured", "TaskNotAllowed"]

@@ -11,7 +11,7 @@ from job_queue.config import QueueSettings
 from job_queue.workers import WorkerInfo
 
 ALICE = {"username": "alice", "password": "wonderland-key-01"}
-FAST = {"worker_heartbeat_seconds": 0.05, "worker_stale_after_seconds": 0.2, "worker_record_ttl_seconds": 30}
+FAST = {"worker_heartbeat_seconds": 0.05, "worker_stale_after_seconds": 1.5, "worker_record_ttl_seconds": 30}
 
 
 def _beat(client, worker_id: str, **fields) -> None:
@@ -59,7 +59,7 @@ def test_stale_workers_cant_be_commanded_but_can_be_removed(make_gateway) -> Non
     client = make_gateway(queue_settings=QueueSettings(_env_file=None, **FAST))
     _beat(client, "alive")
     _beat(client, "dead")
-    time.sleep(0.3)  # longer than the stale threshold
+    time.sleep(1.6)  # longer than the stale threshold
     _beat(client, "alive")
     health = {w["id"]: w["health"] for w in client.get("/admin/workers").json()}
     assert health == {"alive": "healthy", "dead": "stale"}

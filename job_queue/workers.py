@@ -100,6 +100,7 @@ class WorkerInfo(BaseModel):
     completed: int
     failed: int
     retried: int = 0
+    cancelled: int = 0
     started_at: datetime
     last_heartbeat: datetime | None = None  # set by the registry, on Redis's clock
     version: str

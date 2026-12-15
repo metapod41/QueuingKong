@@ -29,8 +29,10 @@ can't block the worker's event loop.
 import importlib
 import inspect
 import logging
+import threading
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -47,6 +49,10 @@ class AnyPayload(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class JobCancelled(Exception):
+    """The task stopped because its job was cancelled."""
+
+
 @dataclass(frozen=True, slots=True)
 class JobContext:
     """What a running task may know about its job."""
@@ -58,6 +64,18 @@ class JobContext:
     attempt: int  # 1 on the first execution, higher after a retry or redelivery
     correlation_id: str | None
     submitted_by: UUID | None
+    scheduled_for: datetime | None = None  # the time this run is for (it may start later)
+    _cancel: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel.is_set()
+
+    def raise_if_cancelled(self) -> None:
+        """For sync tasks: call this between steps. A thread can't be stopped from
+        outside, so without it a sync task runs to the end despite a cancellation."""
+        if self._cancel.is_set():
+            raise JobCancelled
 
     @property
     def logger(self) -> logging.Logger:

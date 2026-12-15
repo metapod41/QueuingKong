@@ -9,7 +9,7 @@ QueuingKong combines two systems:
 
 The core gateway and queue logic (routing, rate limiting, load balancing, circuit breaking, queueing, scheduling, worker coordination) is implemented in this repository rather than delegated to existing frameworks. FastAPI, Redis, PostgreSQL, Docker and Prometheus are used as supporting infrastructure.
 
-> **Status:** Brick 13 of 20 (retries and dead-letter queue). The gateway authenticates callers, enforces RBAC and rate limits, load-balances, caches, tolerates failures, persists its state in PostgreSQL, controls its own concurrency, and records structured logs, usage analytics and an audit trail. Its job engine accepts typed jobs (`POST /jobs`), records them in PostgreSQL and queues them in Redis Streams by priority. Fleets of worker processes (one or many per machine, each running several jobs at once) share the queue, register themselves, heartbeat their health, and can be paused, resumed or drained through the admin API. Temporary failures are retried with backoff; jobs that fail for good wait in a dead-letter queue for an administrator to requeue or discard. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
+> **Status:** Brick 14 of 20 (scheduling and priority management). The gateway authenticates callers, enforces RBAC and rate limits, load-balances, caches, tolerates failures, persists its state in PostgreSQL, controls its own concurrency, and records structured logs, usage analytics and an audit trail. Its job engine accepts typed jobs (`POST /jobs`), records them in PostgreSQL and queues them in Redis Streams by priority. Fleets of worker processes (one or many per machine, each running several jobs at once) share the queue, register themselves, heartbeat their health, and can be paused, resumed or drained through the admin API. Temporary failures are retried with backoff; jobs that fail for good wait in a dead-letter queue for an administrator to requeue or discard. Jobs can be delayed, scheduled for a time or repeated by cron expression or interval, can be cancelled even while running, and priorities share the workers by weight so nothing starves. See [CHANGELOG.md](CHANGELOG.md) and the [roadmap](#roadmap).
 
 ## Architecture (current)
 
@@ -63,6 +63,7 @@ Or start any application on its own:
 ```bash
 python -m gateway.main                       # http://127.0.0.1:8000
 python -m job_queue worker --name worker-1 --concurrency 4 --processes 2  # job workers (needs QUEUE_DATABASE_URL)
+python -m job_queue scheduler --name scheduler-1  # delayed and recurring jobs (run two for high availability)
 python -m services.user_service.main         # http://127.0.0.1:8001
 python -m services.product_service.main      # http://127.0.0.1:8002
 python -m services.notification_service.main # http://127.0.0.1:8003
@@ -85,6 +86,16 @@ curl http://127.0.0.1:8000/api/products -H "Authorization: Bearer $TOKEN"
 # Long-lived credential for scripts
 curl -X POST http://127.0.0.1:8000/auth/api-keys -H "Authorization: Bearer $TOKEN"      -H "Content-Type: application/json" -d '{"name": "laptop"}'
 curl http://127.0.0.1:8000/api/users -H "X-API-Key: qk_..."
+```
+
+Background jobs, now, later and repeatedly (needs `QUEUE_DATABASE_URL`, a worker and a scheduler):
+
+```bash
+curl -X POST http://127.0.0.1:8000/jobs -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"task": "demo.echo", "payload": {"text": "in a minute"}, "delay_seconds": 60, "priority": "high"}'
+curl -X POST http://127.0.0.1:8000/schedules -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"name": "weekday report", "task": "demo.echo", "payload": {"text": "9 a.m."}, "cron": "0 9 * * mon-fri", "timezone": "Europe/Berlin"}'
+curl -X POST http://127.0.0.1:8000/jobs/<job id>/cancel -H "Authorization: Bearer $TOKEN"
 ```
 
 Writing products and the `/admin/*` APIs need the `admin` role.
@@ -132,7 +143,7 @@ QueuingKong/
 │   ├── concurrency/         #   Admission limiter, cancellation, request coalescing, loop-lag monitor
 │   └── routing/             #   Registry, proxy route, request pipeline, reverse proxy, admin API
 ├── database/                # ORM models, engine/sessions, Alembic migrations
-├── job_queue/               # Job engine: task registry, jobs, Redis Streams broker, worker, CLI
+├── job_queue/               # Job engine: task registry, jobs, Redis Streams broker, workers, scheduler, CLI
 │   └── tasks/               #   Task modules (demo tasks)
 ├── services/
 │   ├── user_service/        # Users (port 8001)
@@ -164,5 +175,5 @@ QueuingKong/
 |---|---|
 | 1. Backend foundation & gateway | ✅ 1 Foundation · ✅ 2 Reverse proxy · ✅ 3 Auth · ✅ 4 Rate limiting · ✅ 5 Load balancing |
 | 2. Reliability | ✅ 6 Circuit breaker · ✅ 7 PostgreSQL · ✅ 8 Concurrency · ✅ 9 Analytics & logging |
-| 3. Job queue & workers | ✅ 10 Message queue · ✅ 11 Queue engine · ✅ 12 Workers · ✅ 13 Retries & DLQ · 14 Scheduling · 15 Reliability |
+| 3. Job queue & workers | ✅ 10 Message queue · ✅ 11 Queue engine · ✅ 12 Workers · ✅ 13 Retries & DLQ · ✅ 14 Scheduling · 15 Reliability |
 | 4. Production | 16 Docker · 17 Monitoring · 18 Testing & performance · 19 Security · 20 Deployment |

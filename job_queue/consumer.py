@@ -3,11 +3,13 @@
 Processing is sequential, one message at a time, so a single consumer
 handles each lane of its queue in strict FIFO order.
 
-Priority lanes (Brick 11) are read in strict priority order: before each
-batch, the consumer checks the high lane, then normal, then low, without
-waiting; only when all are empty does it block on all of them at once. A
-steady stream of high-priority work therefore starves the low lane;
-weighted or aging policies are Brick 14. Several consumers in the same group
+Priority lanes (Brick 11): before each batch, the consumer checks the lanes
+without waiting, in the order its ``LaneScheduler`` gives; only when all are
+empty does it block on all of them at once. With the ``strict`` policy that
+order is always high, normal, low, so a steady stream of high-priority work
+starves the low lane. The default ``weighted`` policy (Brick 14) gives each
+lane with waiting messages a share of the work in proportion to its weight.
+Several consumers in the same group
 share the queue (each message goes to one of them), at the cost of global
 ordering. Concurrent execution and worker fleets are Brick 12.
 
@@ -31,7 +33,7 @@ therefore be idempotent (Brick 15 adds idempotency keys).
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 
 from redis.exceptions import RedisError
@@ -71,6 +73,34 @@ class RetryLater(Exception):
         self.delay_seconds = delay_seconds
 
 
+class LaneScheduler:
+    """Decides which priority lane to try first (stride scheduling).
+
+    Each lane has a position that advances by ``1 / weight`` for every message
+    taken from it; the lane that is furthest behind goes first. With weights
+    8, 3 and 1 and all lanes busy, every 12 messages are 8 high, 3 normal and
+    1 low, whatever the batch sizes. A share nobody uses goes to the others: an empty
+    lane is skipped at once, and can't save up its turns for later.
+    """
+
+    def __init__(self, priorities: tuple[Priority, ...], weights: dict[Priority, int] | None) -> None:
+        self.priorities = priorities
+        self.weights = weights  # None: strict priority
+        self._position = {p: 1 / weights[p] for p in priorities} if weights else {}
+
+    def order(self) -> list[Priority]:
+        if self.weights is None:
+            return list(self.priorities)
+        return sorted(self.priorities, key=lambda p: (self._position[p], self.priorities.index(p)))
+
+    def served(self, priority: Priority, count: int, empty: Iterable[Priority] = ()) -> None:
+        if self.weights is None:
+            return
+        for lane in empty:  # they had their turn: catch up with the lane that used it
+            self._position[lane] = max(self._position[lane], self._position[priority])
+        self._position[priority] += count / self.weights[priority]
+
+
 @dataclass
 class ConsumerStats:
     processed: int = 0
@@ -100,10 +130,14 @@ class QueueConsumer:
         self.count = count or broker.settings.read_count
         self.block_ms = block_ms if block_ms is not None else broker.settings.read_block_ms
         self.error_backoff = error_backoff
-        # Always consumed highest first, whatever order they were given in.
+        # Highest first, whatever order they were given in.
         self.priorities = tuple(p for p in PRIORITIES if p in priorities)
         if not self.priorities:
             raise ValueError("at least one priority lane is required")
+        settings = broker.settings
+        self.lanes = LaneScheduler(
+            self.priorities, settings.priority_weights if settings.priority_policy == "weighted" else None
+        )
         self.stats = ConsumerStats()
 
     async def start(self) -> None:
@@ -131,9 +165,9 @@ class QueueConsumer:
     async def fetch(self, count: int | None = None, block_ms: int | None = None) -> list[Entry]:
         """Claim up to ``count`` new messages for this consumer (waiting up to ``block_ms``).
 
-        Strict priority: the first non-empty lane, checked highest first
-        without waiting; if all are empty, block on all of them together
-        (and take one message). Every returned entry is now pending for this
+        Takes from the first non-empty lane in the order of the priority
+        policy, without waiting; if all are empty, blocks on all of them
+        together (and takes one message). Every returned entry is now pending for this
         consumer and must be processed.
         """
         count = count or self.count
@@ -142,11 +176,17 @@ class QueueConsumer:
             return await self.broker.read_new(
                 self.queue, self.name, count=count, block_ms=block, priority=self.priorities[0]
             )
-        for priority in self.priorities:
+        empty: list[Priority] = []
+        for priority in self.lanes.order():
             entries = await self.broker.read_new(self.queue, self.name, count=count, block_ms=None, priority=priority)
             if entries:
+                self.lanes.served(priority, len(entries), empty)
                 return entries
-        return await self.broker.read_new_any(self.queue, self.name, self.priorities, count=1, block_ms=block)
+            empty.append(priority)
+        entries = await self.broker.read_new_any(self.queue, self.name, self.priorities, count=1, block_ms=block)
+        for entry in entries:
+            self.lanes.served(entry.priority, 1)
+        return entries
 
     async def poll_once(self, block_ms: int | None = None) -> int:
         """Fetch new messages and process them one after another. Returns how many."""

@@ -19,6 +19,8 @@ Lifecycle::
   pending command (pause, resume, drain).
 * **Retries**: every ``retry_poll_seconds`` the worker moves retries whose delay
   is over from the delayed set into the queue (atomic, so all workers may do it).
+* **Cancellation**: every ``cancel_poll_seconds`` the worker asks the database
+  whether any job it is running should stop.
 * **Shutdown** (signal, ``drain`` command, or lost name lock): stop claiming
   messages, let running jobs finish for up to ``worker_shutdown_timeout_seconds``,
   then cancel the rest. A cancelled job stays RUNNING with its message
@@ -39,6 +41,7 @@ import uuid
 from datetime import UTC, datetime
 
 from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 
 from core import __version__
 from job_queue.broker import Entry, StreamBroker
@@ -127,7 +130,7 @@ class Worker:
             priorities=list(self.consumer.priorities), concurrency=self.concurrency, state=self.state,
             active=len(self._active), active_jobs=sorted(self.runner.active)[:50],
             completed=self.runner.stats.completed, failed=self.runner.stats.failed,
-            retried=self.runner.stats.retried,
+            retried=self.runner.stats.retried, cancelled=self.runner.stats.cancelled,
             started_at=self.started_at, version=__version__,
         )
 
@@ -165,6 +168,19 @@ class Worker:
                 logger.warning("Could not check for due retries (%s); will retry", type(exc).__name__)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._background_done.wait(), timeout=self.settings.retry_poll_seconds)
+
+    async def _cancellations(self) -> None:
+        # Asked of the database, not signalled through Redis: the request is stored
+        # on the job row, so it can't be lost, and an idle worker asks nothing.
+        while not self._background_done.is_set():
+            if self.runner.active:
+                try:
+                    for job_id in await self.runner.store.cancel_requested(list(self.runner.active)):
+                        self.runner.cancel(job_id)
+                except (SQLAlchemyError, OSError) as exc:
+                    logger.warning("Could not check for cancelled jobs (%s); will retry", type(exc).__name__)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._background_done.wait(), timeout=self.settings.cancel_poll_seconds)
 
     # --- Running ----------------------------------------------------------------------------
 
@@ -226,6 +242,7 @@ class Worker:
             background = asyncio.gather(
                 asyncio.create_task(self._heartbeats(), name=f"heartbeat:{self.name}"),
                 asyncio.create_task(self._promotions(), name=f"retries:{self.name}"),
+                asyncio.create_task(self._cancellations(), name=f"cancellations:{self.name}"),
                 return_exceptions=True,  # an unexpected error must not skip deregistration below
             )
             recovered = await self.consumer.recover_pending()  # this name's unacknowledged messages

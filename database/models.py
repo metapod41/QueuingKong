@@ -10,6 +10,7 @@
                                     (no foreign keys: nothing may rewrite it)
     jobs       *---1 users          background jobs and their lifecycle (Brick 11)
     job_failures *---1 jobs         every failed attempt of a job (Brick 13)
+    schedules  1---* jobs           recurring schedules and the jobs they created (Brick 14)
 
 Constraint names follow a fixed convention, so Alembic migrations can refer
 to them by name, identically on every database.
@@ -222,7 +223,10 @@ class JobRow(Base):
 
     __tablename__ = "jobs"
     __table_args__ = (
-        CheckConstraint("status IN ('pending', 'running', 'retrying', 'completed', 'failed')", name="status_valid"),
+        CheckConstraint(
+            "status IN ('scheduled', 'pending', 'running', 'retrying', 'completed', 'failed', 'cancelled')",
+            name="status_valid",
+        ),
         CheckConstraint("priority IN ('high', 'normal', 'low')", name="priority_valid"),
         CheckConstraint("attempts >= 0", name="attempts_non_negative"),
         # Ids are UUIDv7 (time-ordered): "newest first" per filter is an index range scan on (filter, id).
@@ -232,6 +236,12 @@ class JobRow(Base):
         # The dead-letter queue: a small subset of rows, so a partial index.
         Index("ix_jobs_dead_letters", "id", postgresql_where=text("dead_lettered_at IS NOT NULL"),
               sqlite_where=text("dead_lettered_at IS NOT NULL")),
+        # "What is due?", asked every second by every scheduler: covers only waiting jobs.
+        Index("ix_jobs_due", "scheduled_for", "id", postgresql_where=text("status = 'scheduled'"),
+              sqlite_where=text("status = 'scheduled'")),
+        # At most one job per occurrence of a schedule, whatever the schedulers do.
+        Index("uq_jobs_schedule_occurrence", "schedule_id", "scheduled_for", unique=True,
+              postgresql_where=text("schedule_id IS NOT NULL"), sqlite_where=text("schedule_id IS NOT NULL")),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -257,6 +267,10 @@ class JobRow(Base):
     next_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     dead_lettered_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     requeues: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    # Scheduling and cancellation (Brick 14)
+    scheduled_for: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    schedule_id: Mapped[str | None] = mapped_column(String(32), ForeignKey("schedules.id", ondelete="SET NULL"))
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
 
 class JobFailureRow(Base):
@@ -276,3 +290,45 @@ class JobFailureRow(Base):
     traceback: Mapped[str | None] = mapped_column(String(4000))
     occurred_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
     retry_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+
+class ScheduleRow(Base):
+    """A recurring schedule. Each occurrence becomes one row in ``jobs``."""
+
+    __tablename__ = "schedules"
+    __table_args__ = (
+        CheckConstraint("(cron IS NULL) <> (interval_seconds IS NULL)", name="one_trigger"),
+        CheckConstraint("interval_seconds IS NULL OR interval_seconds > 0", name="interval_positive"),
+        CheckConstraint("priority IN ('high', 'normal', 'low')", name="priority_valid"),
+        CheckConstraint("misfire_policy IN ('run_once', 'skip', 'run_all')", name="misfire_policy_valid"),
+        # Creating the same schedule twice (a client retry) is refused instead of doubling the work.
+        Index("uq_schedules_owner_id_name", "owner_id", "name", unique=True),
+        Index("ix_schedules_due", "next_run_at", postgresql_where=text("enabled"), sqlite_where=text("enabled")),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    task: Mapped[str] = mapped_column(String(100), nullable=False)
+    queue: Mapped[str] = mapped_column(String(48), nullable=False)
+    priority: Mapped[str] = mapped_column(String(8), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONDocument, nullable=False)
+    cron: Mapped[str | None] = mapped_column(String(200))
+    interval_seconds: Mapped[int | None] = mapped_column(Integer)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False)
+    start_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    end_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    misfire_policy: Mapped[str] = mapped_column(String(16), nullable=False)
+    allow_overlap: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    next_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    # Set to NULL if the user is deleted; the scheduler then disables the schedule.
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    # Tracking. last_job_id is informational (no foreign key: it would be circular).
+    last_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    last_job_id: Mapped[str | None] = mapped_column(String(32))
+    runs: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    missed: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    skipped: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    last_error: Mapped[str | None] = mapped_column(String(500))

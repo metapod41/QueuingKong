@@ -808,9 +808,9 @@ client --POST /jobs--> gateway (producer; Brick 11 adds the job record first)
 | Delivery count, idle time per message | No | Hand-written | No | No | Built in (`XPENDING`) |
 | Take over a dead consumer's work | n/a | Hand-written scanner | n/a | Hand-written | `XCLAIM`/`XAUTOCLAIM` |
 | Inspection | `LLEN`, `LRANGE` | Partly | None | `ZRANGE` | `XLEN`, `XINFO`, `XPENDING`, `XRANGE` |
-| Natural fit | Simple best-effort queues | Reliable queues on old Redis | Live notifications | Delayed/scheduled jobs (Brick 14) | **Reliable work queues** |
+| Natural fit | Simple best-effort queues | Reliable queues on old Redis | Live notifications | "What is due?" (retry delays) | **Reliable work queues** |
 
-Streams give at-least-once delivery with acknowledgement, per-message bookkeeping and recovery primitives natively, so the queue uses streams only. Sorted sets will be added in Brick 14 for *delayed* jobs (a different job: ordering by due time), feeding into these same streams, rather than mixing two delivery mechanisms for one queue.
+Streams give at-least-once delivery with acknowledgement, per-message bookkeeping and recovery primitives natively, so the queue uses streams only. A sorted set holds waiting retries (a different job: ordering by due time) and feeds into these same streams.
 
 ### Design
 
@@ -863,7 +863,7 @@ POST /jobs {task, payload, priority?}
 202 + Location: /jobs/{id}
 
 worker (python -m job_queue worker)
-   reads lanes high -> normal -> low (strict priority)
+   reads lanes high, normal, low (weighted, or strict priority)
    job row?            no  -> quarantine (unknown_job)
    already finished?   yes -> skip (duplicate delivery), acknowledge
    task registered, payload valid?  no -> FAILED (unknown_task / invalid_payload)
@@ -907,7 +907,7 @@ worker (python -m job_queue worker)
 
 ### Priority-based queue selection
 
-Each queue has three lanes (`qk:queue:{default}:high`, `qk:queue:{default}` and `qk:queue:{default}:low`, one hash tag, so one `XREADGROUP` can wait on all three). The job's priority (the task's default, or the caller's choice) selects the lane. Workers check lanes in strict priority order without waiting, and block on all three only when all are empty. Strict priority can starve the low lane under sustained high-priority load; weighted or aging policies come with scheduling in Brick 14. Length limits apply per lane, so a full normal lane doesn't block urgent jobs.
+Each queue has three lanes (`qk:queue:{default}:high`, `qk:queue:{default}` and `qk:queue:{default}:low`, one hash tag, so one `XREADGROUP` can wait on all three). The job's priority (the task's default, or the caller's choice) selects the lane. Workers check the lanes without waiting, in the order of the priority policy (see [Sharing workers between priorities](#sharing-workers-between-priorities)), and block on all three only when all are empty. Length limits apply per lane, so a full normal lane doesn't block urgent jobs.
 
 ### Where code runs
 
@@ -935,7 +935,7 @@ Only task *names* travel through Redis. A worker runs only functions its own dep
 | Identity | The worker's name is its consumer name in the queue's consumer group and its key in the registry. Default `<hostname>-<pid>`; pass `--name` for a stable name, so a restart resumes the predecessor's unacknowledged messages. |
 | Registration | A **name lock** (`SET NX PX` with a random per-process token, renewed by each heartbeat, TTL = `QUEUE_WORKER_STALE_AFTER_SECONDS`). A second live process with the same name is refused: two processes sharing one consumer name would share one pending list. Release and renewal compare the token (Lua), so a process never touches a successor's lock. |
 | Capacity | The worker claims only as many messages as it has free slots (`XREADGROUP COUNT = free`), and none when full. Messages stay in the stream for whichever worker is free: the queue load-balances (pull model), and a slow worker never hoards work. |
-| Consumption | Strict priority lanes (Brick 11) with short blocking reads (at most 1 s), so a stop request is noticed quickly without cancelling a read that may already have claimed messages. |
+| Consumption | Priority lanes (Brick 11) with short blocking reads (at most 1 s), so a stop request is noticed quickly without cancelling a read that may already have claimed messages. |
 | Heartbeat | Every `QUEUE_WORKER_HEARTBEAT_SECONDS`: renew the name lock, pick up a pending command, publish the status record (state, active jobs, completed and failed counts, concurrency, host, pid, version). |
 | Health | `healthy` while the last heartbeat is younger than `QUEUE_WORKER_STALE_AFTER_SECONDS`, else `stale` (crashed, frozen or partitioned). The record expires after `QUEUE_WORKER_RECORD_TTL_SECONDS`. Ages are measured on the **Redis server's clock** (`TIME`), for writing and judging heartbeats, so clock skew between machines doesn't matter. |
 | Commands | `pause` (stop claiming; running jobs continue), `resume`, `drain` (graceful stop). Left in a per-worker key by the management API and applied on the next heartbeat: a key survives a brief disconnection, Pub/Sub wouldn't. A read already waiting when `pause` arrives may still deliver one batch, which is then processed. |
@@ -1015,11 +1015,85 @@ It is a set of rows (`jobs.dead_lettered_at IS NOT NULL`, with a partial index),
 
 This differs from the quarantine stream (Brick 10), which holds messages that were never valid jobs.
 
+## Scheduling, cancellation and priorities (Brick 14)
+
+```
+POST /jobs {run_at}      POST /schedules {cron}
+        |                        |
+        v                        v
+PostgreSQL: jobs (scheduled)   schedules (next_run_at)
+        ^                        |
+        |   1. fire: one transaction = lock due schedules (SKIP LOCKED),
+        +------ insert one job per occurrence, advance next_run_at
+        |
+        |   2. promote: lock due jobs (SKIP LOCKED), publish_once to Redis,
+        v      status = pending, commit, delete the markers
+Redis lanes high / normal / low ---> workers (weighted)
+
+scheduler-1, scheduler-2, ...: identical, stateless, all active
+```
+
+### Why PostgreSQL holds what is waiting
+
+| | Redis sorted set | PostgreSQL row + partial index (chosen) |
+|---|---|---|
+| "What is due?" | `ZRANGEBYSCORE`, very fast | Index scan over waiting rows only, fast enough each second |
+| Losing Redis | Every future job is lost, or must be rebuilt | Nothing is lost; jobs are even accepted while Redis is down |
+| Cancel, list, filter | A second structure to keep in step | The job row itself |
+| Waiting for months | Uses memory all that time | Uses disk |
+
+Retry delays (Brick 13) stay in a sorted set: they are short and frequent, and the database is their backup.
+
+### Atomic promotion
+
+Promotion touches two systems, so it can't be one transaction. Instead the Redis step is made safe to repeat: `publish_once` is a Lua script that adds the message and a marker key (`...:published:<job id>`) together, and does nothing if the marker exists.
+
+| Crash | What happens |
+|---|---|
+| Before publishing | The transaction rolls back; the job is still `scheduled` and due |
+| After publishing, before the commit | The same, but the next scheduler finds the marker and only records `pending`. If a worker was faster, the job has already run and is no longer `scheduled` |
+| After the commit, before deleting the marker | The marker expires after 7 days |
+
+A full lane leaves its jobs `scheduled` (and visible as overdue) and doesn't hold up the other lanes.
+
+### Recurring schedules
+
+`job_queue/schedules.py` (pure planning), `schedule_store.py`, `cron.py`. An occurrence becomes a job in the transaction that moves the schedule on, and a unique index on `(schedule_id, scheduled_for)` guarantees one job per occurrence.
+
+- **Cron** is implemented here: lists, ranges, steps, names, shortcuts, the either-day rule. It is evaluated in the schedule's time zone. Across daylight saving changes, a fixed time that doesn't exist runs once, moved by the gap; one that exists twice runs once; expressions with `*` in the hour field keep running every hour.
+- **Intervals** are multiples from a fixed anchor, so delays don't add up.
+- **Missed runs** follow the schedule's `misfire_policy`: `run_once`, `skip` or `run_all` (bounded). Pausing isn't missing: a resumed schedule continues from now.
+- **Overlap**: `allow_overlap: false` skips a run while an earlier job of the schedule is unfinished, and counts it.
+- **Rights are checked at every run.** A schedule acts for its owner indefinitely, so if the account is disabled or loses the task's role, the scheduler disables the schedule and records why.
+- A schedule that can't be planned (its time zone disappeared) is disabled with the error, and the others continue.
+
+### Availability and recovery
+
+Schedulers keep no state and elect no leader. Run two: they take different rows (`SKIP LOCKED`), and if one dies its locks are released with its connection and the other continues on its next poll. `GET /admin/scheduler` shows live schedulers and how far behind they are; **if none is running, scheduled work waits**. Schedulers use their machine's clock, so keep it synchronised.
+
+### Cancellation
+
+| Status | What cancelling does |
+|---|---|
+| `scheduled`, `pending`, `retrying` | One `UPDATE` to `cancelled`. Any message stays in Redis and is skipped when it is read |
+| `running` | Sets `cancel_requested_at`. The worker asks the database each `QUEUE_CANCEL_POLL_SECONDS` about the jobs it is running, and stops this one |
+| `completed`, `failed` | `409` |
+
+The same `UPDATE` decides between the first two rows by the current status, so it can't race with a worker starting the job. An async task is cancelled at its next `await` and can clean up. A thread can't be stopped from outside, so a sync task has to call `ctx.raise_if_cancelled()`. A cancelled job is never retried. If its worker died, it stays `running` until its message is delivered again and is then cancelled instead of run.
+
+### Sharing workers between priorities
+
+With `strict` priority, sustained high-priority work starves the low lane. The default `weighted` policy uses stride scheduling (`LaneScheduler` in `consumer.py`): each lane's position advances by `1/weight` per message, and the lane furthest behind goes first. With weights 8/3/1 and all lanes busy, 12 messages are 8 high, 3 normal, 1 low; unused shares go to the others, and an idle lane can't save up turns. Each worker keeps its own positions, so the shares hold per worker without coordination.
+
+### Limitations
+
+Precision is the poll interval plus queueing time. A job with `allow_overlap: false` whose worker died blocks its schedule until the message is redelivered (Brick 15). Shares count messages, not running time. Old finished jobs are not cleaned up, so a frequent schedule grows the `jobs` table.
+
 ## Planned evolution
 
 | Brick | Architectural change |
 |---|---|
-| 14–15 | Scheduling and crash recovery, on top of the Brick 10-13 queue, job engine, workers and retries |
+| 15 | Crash recovery, leases and idempotency, on top of the queue, workers, retries and scheduler |
 
 ## Naming note: no top-level `queue` package
 

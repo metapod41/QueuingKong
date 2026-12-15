@@ -5,6 +5,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-15
+
+Brick 14: scheduling and priority management.
+
+### Added
+- Delayed and scheduled jobs: `delay_seconds` or `run_at` on `POST /jobs`; new status `scheduled`. Stored in PostgreSQL, so they survive losing Redis.
+- Recurring schedules (`/schedules`): cron expressions with time zones and daylight saving rules, or fixed intervals; start and end dates; pause and resume; per-schedule policy for missed runs (`run_once`, `skip`, `run_all`) and overlap protection; run tracking; the owner's rights are checked at every run. Changes are audited.
+- Scheduler process: `python -m job_queue scheduler`. Stateless; any number can run at once. `GET /admin/scheduler` shows live schedulers and the overdue backlog; `GET /admin/schedules` lists all schedules.
+- Cancellation: `POST /jobs/{id}/cancel`, status `cancelled`, `ctx.raise_if_cancelled()` for sync tasks. CLI: `cancel`, `schedules`, `schedulers`, `submit --delay/--at`. Demo task `demo.countdown`.
+- Migration `0005`: `schedules` table; `jobs.scheduled_for`, `schedule_id`, `cancel_requested_at`.
+- Settings: `QUEUE_SCHEDULER_POLL_SECONDS`, `QUEUE_SCHEDULE_*`, `QUEUE_PRIORITY_POLICY`, `QUEUE_PRIORITY_WEIGHTS`, `QUEUE_CANCEL_POLL_SECONDS`.
+- Dependency: `tzdata`, for time zones on systems without zone data (Windows, slim images).
+
+### Changed
+- **Priority lanes are shared by weight by default** (8/3/1) instead of strictly, so low-priority jobs can't starve. `QUEUE_PRIORITY_POLICY=strict` restores the old order.
+- Job stats include `scheduled` and `cancelled`.
+
+### Fixed
+- A task raising `CancelledError` itself left its job `running`; it is now a failure like any other.
+
 ## [0.13.0] - 2026-12-14
 
 Brick 13: retry mechanism and dead-letter queue.

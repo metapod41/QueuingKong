@@ -171,9 +171,13 @@ async def test_stopping_deregisters_and_frees_the_name(cluster) -> None:
     await _until(lambda: _registered(cluster.registry, "w1"))
     first.request_stop("test")
     await _until(lambda: _gone(cluster.registry, "w1"))
-    assert await cluster.registry.redis.exists(cluster.registry.lock_key("w1")) == 0
+    await _until(lambda: _name_free(cluster.registry, "w1"))  # released just after the record is removed
     cluster.make_worker("w1")  # the name is free again
     await _until(lambda: _registered(cluster.registry, "w1"))
+
+
+async def _name_free(registry, name: str) -> bool:
+    return not await registry.redis.exists(registry.lock_key(name))
 
 
 async def _gone(registry, name: str) -> bool:
@@ -205,10 +209,15 @@ async def test_drain_lets_running_jobs_finish_then_stops(cluster) -> None:
     job = await cluster.manager.submit("nap", {"seconds": 0.4})
     worker = cluster.make_worker("w1")
     await _until(lambda: _running(cluster.store, job.id))
+    await _until(lambda: _registered(cluster.registry, "w1"))  # a job can start before the first heartbeat
     await cluster.registry.send_command("w1", "drain")
     await _until(lambda: _gone(cluster.registry, "w1"))
     assert worker.stop_reason == "drain command"
     assert (await cluster.store.get(job.id)).status is JobStatus.COMPLETED  # finished, not cancelled
+
+
+async def _registered(registry, worker_id: str) -> bool:
+    return await registry.get(worker_id) is not None
 
 
 async def _running(store, job_id: str) -> bool:
@@ -220,6 +229,7 @@ async def test_jobs_still_running_at_the_shutdown_deadline_are_cancelled_and_lef
     job = await cluster.manager.submit("nap", {"seconds": 30})
     worker = cluster.make_worker("w1")
     await _until(lambda: _running(cluster.store, job.id))
+    await _until(lambda: _registered(cluster.registry, "w1"))  # a job can start before the first heartbeat
     worker.request_stop("test")
     await _until(lambda: _gone(cluster.registry, "w1"))
     assert (await cluster.store.get(job.id)).status is JobStatus.RUNNING  # runs again after a restart

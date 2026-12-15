@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import time
 from collections import Counter
 
 from pydantic import BaseModel, Field
@@ -43,6 +44,16 @@ async def sleep(payload: SleepPayload) -> dict:
     """Wait for a number of seconds (without blocking the worker)."""
     await asyncio.sleep(payload.seconds)
     return {"slept_seconds": payload.seconds}
+
+
+@task("demo.countdown", payload=SleepPayload, timeout_seconds=90)
+def countdown(payload: SleepPayload, ctx: JobContext) -> dict:
+    """Block a thread for a number of seconds, but stop when cancelled (a cooperating sync task)."""
+    deadline = time.monotonic() + payload.seconds
+    while (remaining := deadline - time.monotonic()) > 0:
+        ctx.raise_if_cancelled()
+        time.sleep(min(remaining, 0.1))
+    return {"counted_seconds": payload.seconds}
 
 
 @task("demo.fail", payload=FailPayload, retry=NO_RETRY)

@@ -17,6 +17,7 @@ One PDF per brick, covering the concepts it introduced, its architecture decisio
 | 11. Custom job queue engine | [brick-11-job-engine.pdf](brick-11-job-engine.pdf) |
 | 12. Distributed worker architecture | [brick-12-distributed-workers.pdf](brick-12-distributed-workers.pdf) |
 | 13. Retry mechanism and dead letter queue | [brick-13-retries-dlq.pdf](brick-13-retries-dlq.pdf) |
+| 14. Scheduling and priority management | [brick-14-scheduling.pdf](brick-14-scheduling.pdf) |
 
 ## Editing
 

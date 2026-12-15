@@ -277,6 +277,8 @@ Each event: `id`, `occurred_at`, `action`, `outcome`, `actor_user_id`, `actor_us
 | `service.create`, `service.replace`, `service.delete` | The service registry changes (with the new definition) |
 | `cache.invalidate`, `block.remove`, `circuit.reset` | Traffic administration |
 | `job.requeue`, `job.requeue_many`, `job.discard` | Dead-letter recovery (a corrected payload is noted, not copied) |
+| `job.cancel` | An administrator cancels someone else's job |
+| `schedule.create`, `schedule.update`, `schedule.delete` | Recurring schedules (which fields changed, not the payload) |
 | `worker.pause`, `worker.resume`, `worker.drain`, `worker.remove` | Worker management |
 | `authorization.denied` | An authenticated caller without the role is refused (`403`) on the admin API |
 
@@ -289,11 +291,16 @@ Each event: `id`, `occurred_at`, `action`, `outcome`, `actor_user_id`, `actor_us
 | `POST` | `/jobs` | any | `202` the job (`status: "pending"`), `Location: /jobs/{id}` | `401`; `403` the task requires a role you lack; `413` too large; `422` unknown task, invalid `priority`, or `Invalid payload for this task` (with field locations, never values); `503` queue full or queue Redis down: the job was recorded as `failed` (`enqueue_failed`), `details` = `{"job_id", "status"}`, `Retry-After: 5` |
 | `GET` | `/jobs/{id}` | any | `200` the job, if you submitted it (admins: any job) | `404` not found *or not yours* (ids can't be probed); `422` not a job id |
 | `GET` | `/jobs/{id}/failures` | any | `200` every failed attempt, oldest first: `attempt`, `round` (0, then +1 per requeue), `worker`, `kind`, `type`, `message`, `traceback`, `occurred_at`, `retry_at` | `404` |
+| `POST` | `/jobs/{id}/cancel` | any | `200` the job, `cancelled` (also if it already was); `202` it is running and has been asked to stop | `404`; `409` already `completed` or `failed` |
 | `GET` | `/jobs` | any | `200` `{"items", "next_before_id"}`: your jobs, newest first. Filters: `status`, `task`; paging: `before_id`, `limit` (1-200, default 50) | `401`, `422` |
 
 Body: `{"task": "demo.echo", "payload": {"text": "hello"}, "priority": "high"}`. `priority` (`high`, `normal`, `low`) defaults to the task's; it selects the lane the job is queued in.
 
-A job: `id` (UUIDv7, 32 hex characters, time-ordered), `task`, `queue`, `priority`, `status` (`pending`, `running`, `retrying`, `completed`, `failed`), `payload` (as validated), `result` (the task's return value; `{"_omitted": ...}` if it wasn't JSON-serialisable or exceeded `QUEUE_MAX_RESULT_BYTES`), `error` (`type`, `message`, `traceback`, `kind` = `transient`/`permanent`; credentials masked), `attempts` (executions started), `failures` (executions that failed), `max_attempts`, `next_attempt_at` (while `retrying`), `dead_lettered_at`, `requeues` (manual recoveries; `attempts` and `failures` restart at 0), `worker`, `submitted_by`, `correlation_id`, `created_at`, `started_at`, `finished_at`, `duration_ms`.
+To run it later, add `"delay_seconds": 3600` **or** `"run_at": "2027-01-31T09:00:00+01:00"` (an offset is required; more than a minute in the past or beyond `QUEUE_SCHEDULE_MAX_AHEAD_DAYS` is `422`). The job is `scheduled` until a scheduler process queues it. Accepting it doesn't need Redis.
+
+Cancelling a running job: an async task is stopped within about `QUEUE_CANCEL_POLL_SECONDS`; a sync task only if it calls `ctx.raise_if_cancelled()`. A task that finishes first is `completed`.
+
+A job: `id` (UUIDv7, 32 hex characters, time-ordered), `task`, `queue`, `priority`, `status` (`scheduled`, `pending`, `running`, `retrying`, `completed`, `failed`, `cancelled`), `payload` (as validated), `result` (the task's return value; `{"_omitted": ...}` if it wasn't JSON-serialisable or exceeded `QUEUE_MAX_RESULT_BYTES`), `error` (`type`, `message`, `traceback`, `kind` = `transient`/`permanent`; credentials masked), `attempts` (executions started), `failures` (executions that failed), `max_attempts`, `next_attempt_at` (while `retrying`), `dead_lettered_at`, `requeues` (manual recoveries; `attempts` and `failures` restart at 0), `scheduled_for`, `schedule_id` (the recurring schedule that created it), `cancel_requested_at`, `worker`, `submitted_by`, `correlation_id`, `created_at`, `started_at`, `finished_at`, `duration_ms`.
 
 Error `type`s recorded by the engine itself: `enqueue_failed`, `unknown_task` (the worker doesn't have the task), `invalid_payload` (the payload no longer matches the task's model), `TimeoutError` (the task's timeout expired), `worker_lost` (interrupted too many times); otherwise the exception class raised by the task.
 
@@ -302,9 +309,37 @@ Admin (`admin` role):
 | Method | Path | Response |
 |---|---|---|
 | `GET` | `/admin/jobs` | All jobs, newest first. Filters: `status`, `task`, `queue`, `submitted_by`; paging as above |
-| `GET` | `/admin/jobs/stats` | `by_status` (`{"pending": n, ...}`) and `by_task` (`[{task, pending, running, retrying, completed, failed}]`) |
+| `GET` | `/admin/jobs/stats` | `by_status` (`{"pending": n, ...}`) and `by_task` (`[{task, scheduled, pending, running, retrying, completed, failed, cancelled}]`) |
 | `GET` | `/admin/jobs/{id}` | Any job |
 
+
+### Schedules
+
+Recurring jobs. A schedule creates one ordinary job per occurrence.
+
+| Method | Path | Auth | Success | Errors |
+|---|---|---|---|---|
+| `POST` | `/schedules` | any | `201` the schedule, `Location` | `403` the task requires a role you lack; `409` you already have one with this name, or too many; `413`; `422` invalid timing, time zone, task or payload |
+| `GET` | `/schedules` | any | `200` `{"items", "next_before_id"}`: yours, newest first | |
+| `GET` | `/schedules/{id}` | any | `200` with `upcoming`, the next 5 run times | `404` not found or not yours |
+| `GET` | `/schedules/{id}/jobs` | any | `200` the jobs it created, newest first | `404` |
+| `PATCH` | `/schedules/{id}` | any | `200`; only the fields sent change. `{"enabled": false}` pauses, `true` resumes from now | `404`, `409`, `413`, `422` |
+| `DELETE` | `/schedules/{id}` | any | `204`; its jobs are kept (a job already created still runs) | `404` |
+
+| Field | Meaning |
+|---|---|
+| `name` | Required, unique per owner, so a repeated request can't create the schedule twice |
+| `task`, `payload`, `priority` | As for `POST /jobs`. `task` can't be changed later |
+| `cron` **or** `interval_seconds` | Five-field cron (`*/15 8-18 * * mon-fri`, `@daily`), or a fixed interval counted from `start_at` (or creation) |
+| `timezone` | IANA name for `cron`, default `UTC` |
+| `start_at`, `end_at` | Optional limits (with a UTC offset) |
+| `misfire_policy` | For runs missed while no scheduler was running: `run_once` (default), `skip`, `run_all` |
+| `allow_overlap` | `false`: skip a run while an earlier one hasn't finished |
+| `enabled` | Default `true` |
+
+Responses add `state` (`active`, `paused`, `finished`), `next_run_at`, `last_run_at`, `last_job_id`, `runs`, `missed`, `skipped` (by overlap protection), `last_error` (why the scheduler disabled it, for example because the owner's account was disabled) and `owner_id`.
+
+Admin (`admin` role): `GET /admin/schedules` (all; filter `owner_id`) and `GET /admin/scheduler`: `running`, `schedulers` (live processes) and `backlog` (`scheduled`, `overdue`, `oldest_overdue_seconds`). Admins may also read, change and delete any schedule.
 
 ### Admin: dead letters
 
@@ -324,7 +359,7 @@ Requires the `admin` role; `503` if the queue's Redis is unreachable.
 
 | Method | Path | Success | Errors |
 |---|---|---|---|
-| `GET` | `/admin/workers` | `200` registered workers: `id`, `hostname`, `pid`, `queue`, `priorities`, `concurrency`, `state` (`starting`, `running`, `paused`, `draining`), `active`, `active_jobs`, `completed`, `failed`, `started_at`, `last_heartbeat`, `version`, `health` (`healthy`/`stale`), `heartbeat_age_seconds` | |
+| `GET` | `/admin/workers` | `200` registered workers: `id`, `hostname`, `pid`, `queue`, `priorities`, `concurrency`, `state` (`starting`, `running`, `paused`, `draining`), `active`, `active_jobs`, `completed`, `failed`, `retried`, `cancelled`, `started_at`, `last_heartbeat`, `version`, `health` (`healthy`/`stale`), `heartbeat_age_seconds` | |
 | `GET` | `/admin/workers/{id}` | `200` one worker | `404`, `422` invalid id |
 | `POST` | `/admin/workers/{id}/{command}` | `202` `{"worker", "command", "applies_within_seconds"}`. `command`: `pause` (stop claiming jobs), `resume`, `drain` (finish running jobs, then exit). Applied on the worker's next heartbeat. | `404`, `409` the worker is stale, `422` unknown command |
 | `DELETE` | `/admin/workers/{id}` | `204` forgets a stale worker's record | `404`, `409` the worker is alive (drain it instead) |

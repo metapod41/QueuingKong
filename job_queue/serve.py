@@ -1,4 +1,4 @@
-"""Builds and runs one worker in the current process (used by the CLI and the supervisor).
+"""Builds and runs one worker or scheduler in this process (used by the CLI and the supervisor).
 
 Signals: the first Ctrl+C / SIGTERM starts a graceful shutdown (stop claiming,
 finish running jobs, deregister); a second one aborts immediately.
@@ -14,7 +14,10 @@ from redis.exceptions import RedisError
 from database.engine import create_database_engine, create_session_factory, ensure_schema_is_current
 from job_queue.broker import StreamBroker, create_queue_redis
 from job_queue.config import QueueSettings
+from job_queue.manager import QueueManager
 from job_queue.registry import default_registry, load_task_modules
+from job_queue.schedule_store import SqlScheduleStore
+from job_queue.scheduler import Scheduler
 from job_queue.store import SqlJobStore
 from job_queue.worker import Worker
 from job_queue.workers import WorkerNameInUse, WorkerRegistry
@@ -24,7 +27,7 @@ logger = logging.getLogger(__name__)
 EXIT_OK, EXIT_CONFIG, EXIT_NAME_IN_USE, EXIT_UNAVAILABLE = 0, 2, 3, 4
 
 
-def _install_signal_handlers(loop: asyncio.AbstractEventLoop, worker: Worker) -> dict:
+def _install_signal_handlers(loop: asyncio.AbstractEventLoop, process: Worker | Scheduler) -> dict:
     received = 0
 
     def handler(signum, frame) -> None:  # noqa: ANN001
@@ -33,7 +36,7 @@ def _install_signal_handlers(loop: asyncio.AbstractEventLoop, worker: Worker) ->
         if received > 1:
             raise KeyboardInterrupt  # second signal: stop now
         # Signal handlers run between bytecodes on the main thread; hand over to the loop.
-        loop.call_soon_threadsafe(worker.request_stop, f"signal {signal.Signals(signum).name}")
+        loop.call_soon_threadsafe(process.request_stop, f"signal {signal.Signals(signum).name}")
 
     previous = {}
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -88,6 +91,33 @@ async def serve(
         finally:
             if watcher is not None:
                 watcher.cancel()
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        return EXIT_OK
+    finally:
+        await redis.aclose()
+        await engine.dispose()
+
+
+async def serve_scheduler(name: str, *, settings: QueueSettings | None = None) -> int:
+    """Run one scheduler until it is signalled to stop. Returns a process exit code."""
+    settings = settings or QueueSettings()
+    if settings.database_url is None:
+        logger.error("QUEUE_DATABASE_URL is not set: schedules are stored in PostgreSQL")
+        return EXIT_CONFIG
+    load_task_modules(settings.task_modules)
+    engine = create_database_engine(
+        settings.database_url.get_secret_value(), application_name="queuingkong-scheduler")
+    redis = create_queue_redis(settings)
+    try:
+        await ensure_schema_is_current(engine)
+        sessions = create_session_factory(engine)
+        manager = QueueManager(StreamBroker(redis, settings), SqlJobStore(sessions), default_registry)
+        scheduler = Scheduler(manager, SqlScheduleStore(sessions), name=name)
+        previous = _install_signal_handlers(asyncio.get_running_loop(), scheduler)
+        try:
+            await scheduler.run()
+        finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
         return EXIT_OK

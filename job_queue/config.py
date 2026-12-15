@@ -6,11 +6,13 @@ duplicating configuration.
 """
 
 import re
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from core.config import ENV_FILE
+from job_queue.messages import PRIORITIES, Priority
 
 QUEUE_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")  # anchored: also used as a pydantic pattern
 
@@ -61,6 +63,24 @@ class QueueSettings(BaseSettings):
     # the dead-letter queue: it may be what kills the workers.
     max_interruptions: int = Field(default=5, ge=0, le=100)
 
+    # Scheduling and priorities (Brick 14).
+    # How often a scheduler looks for due work (the precision of scheduled times).
+    scheduler_poll_seconds: float = Field(default=1.0, gt=0, le=60)
+    # An occurrence at most this late still counts as on time (misfire policy "skip").
+    schedule_misfire_grace_seconds: float = Field(default=60.0, ge=0, le=86_400)
+    # Most jobs one schedule creates at once when catching up ("run_all").
+    schedule_max_catchup: int = Field(default=100, ge=1, le=1000)
+    schedule_min_interval_seconds: int = Field(default=10, ge=1, le=86_400)
+    schedule_max_per_user: int = Field(default=100, ge=1, le=100_000)
+    schedule_max_ahead_days: int = Field(default=366, ge=1, le=3660)  # furthest run_at / delay
+    # "weighted": under load, lanes share the workers in proportion to the weights,
+    # so low priority work is slow but never starves. "strict": a lane is only
+    # served while every higher one is empty.
+    priority_policy: Literal["weighted", "strict"] = "weighted"
+    priority_weights: dict[Priority, int] = Field(default_factory=lambda: {"high": 8, "normal": 3, "low": 1})
+    # How often a worker checks whether one of its running jobs should be cancelled.
+    cancel_poll_seconds: float = Field(default=1.0, gt=0, le=60)
+
     # Workers (Brick 12).
     worker_concurrency: int = Field(default=4, ge=1, le=1000)  # jobs one worker process runs at once
     worker_heartbeat_seconds: float = Field(default=5.0, gt=0, le=300)
@@ -81,6 +101,13 @@ class QueueSettings(BaseSettings):
         if len(set(names)) != len(names):
             raise ValueError("queue names must be unique")
         return names
+
+    @field_validator("priority_weights")
+    @classmethod
+    def _all_lanes_weighted(cls, weights: dict[str, int]) -> dict[str, int]:
+        if set(weights) != set(PRIORITIES) or any(not 1 <= w <= 1000 for w in weights.values()):
+            raise ValueError("priority_weights needs a weight of 1-1000 for each of high, normal and low")
+        return weights
 
     @field_validator("database_url", mode="before")
     @classmethod

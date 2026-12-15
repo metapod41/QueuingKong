@@ -29,6 +29,7 @@ from gateway.auth.sql_repository import SqlApiKeyRepository, SqlUserRepository
 from gateway.config import GatewaySettings
 from gateway.routing.store import InMemoryRouteStore, RouteStore, SqlRouteStore
 from gateway.usage.recorder import InMemoryUsageStore, SqlUsageStore, UsageStore
+from job_queue.schedule_store import InMemoryScheduleStore, ScheduleStore, SqlScheduleStore
 from job_queue.store import InMemoryJobStore, JobStore, SqlJobStore
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,7 @@ class Storage:
     analytics: AnalyticsStore
     audit: AuditStore
     jobs: JobStore
+    schedules: ScheduleStore
     engine: AsyncEngine | None = None
     owns_engine: bool = False
 
@@ -66,9 +68,11 @@ def build_storage(settings: GatewaySettings, engine: AsyncEngine | None = None) 
         logger.warning("GATEWAY_DATABASE_URL is not set; using in-memory storage (lost on restart, not shared)")
         users = InMemoryUserRepository()
         usage = InMemoryUsageStore()
+        jobs = InMemoryJobStore()
         return Storage(
             users, InMemoryApiKeyRepository(), InMemoryRouteStore(), usage,
-            InMemoryAnalytics(usage, users), InMemoryAuditStore(), InMemoryJobStore(),
+            InMemoryAnalytics(usage, users), InMemoryAuditStore(), jobs,
+            InMemoryScheduleStore(jobs),
         )
     sessions = create_session_factory(engine)
     return Storage(
@@ -79,6 +83,7 @@ def build_storage(settings: GatewaySettings, engine: AsyncEngine | None = None) 
         SqlAnalytics(sessions),
         SqlAuditStore(sessions),
         SqlJobStore(sessions),
+        SqlScheduleStore(sessions),
         engine=engine,
         owns_engine=owns_engine,
     )

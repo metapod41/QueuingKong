@@ -161,6 +161,15 @@ Read by the gateway (the producer) and by every consumer process, so they always
 | `QUEUE_RETRY_MAX_SECONDS` | `300` | Longest such delay. |
 | `QUEUE_RETRY_POLL_SECONDS` | `1` | How often each worker moves due retries into the queue (the precision of retry times). |
 | `QUEUE_MAX_INTERRUPTIONS` | `5` | Times a job may be cut off by a dying or stopping worker before it is dead-lettered as `worker_lost`. |
+| `QUEUE_SCHEDULER_POLL_SECONDS` | `1` | How often a scheduler looks for due jobs and schedules (the precision of scheduled times). |
+| `QUEUE_SCHEDULE_MISFIRE_GRACE_SECONDS` | `60` | With misfire policy `skip`, an occurrence at most this late still runs. |
+| `QUEUE_SCHEDULE_MAX_CATCHUP` | `100` (1–1000) | With misfire policy `run_all`, the most jobs one schedule creates at once (the newest occurrences are kept). |
+| `QUEUE_SCHEDULE_MIN_INTERVAL_SECONDS` | `10` | Smallest `interval_seconds` a schedule may have. Cron can't go below one minute. |
+| `QUEUE_SCHEDULE_MAX_PER_USER` | `100` | Recurring schedules one user may own. |
+| `QUEUE_SCHEDULE_MAX_AHEAD_DAYS` | `366` | How far in the future `run_at` or `delay_seconds` may be. |
+| `QUEUE_PRIORITY_POLICY` | `weighted` | `weighted`: busy lanes share the workers by weight, so low priority is slow but never starves. `strict`: a lane is served only while every higher one is empty. |
+| `QUEUE_PRIORITY_WEIGHTS` | `{"high": 8, "normal": 3, "low": 1}` | Each lane's share when all are busy (1–1000 each). |
+| `QUEUE_CANCEL_POLL_SECONDS` | `1` | How often a worker checks whether a job it is running was cancelled. |
 | `QUEUE_WORKER_CONCURRENCY` | `4` (1–1000) | Jobs one worker process runs at once (overridden by `worker --concurrency`). |
 | `QUEUE_WORKER_HEARTBEAT_SECONDS` | `5` | How often a worker renews its name lock, publishes its status and checks for commands. Also the delay before a command applies. |
 | `QUEUE_WORKER_STALE_AFTER_SECONDS` | `15` | A worker silent for this long is reported `stale`, and its name may be taken by a replacement. Must exceed the heartbeat interval. |

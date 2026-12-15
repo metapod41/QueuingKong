@@ -4,10 +4,11 @@ For each message (one at a time, highest priority lane first):
 
 1. Load the job row. No row: the message wasn't created by the job API (or
    the row was removed), so it is quarantined (``unknown_job``).
-2. Already COMPLETED or FAILED: a duplicate delivery (the worker finished it
+2. Already COMPLETED, FAILED or CANCELLED: a duplicate delivery (the worker finished it
    but crashed before acknowledging). Skip it: the job record makes the
    redelivery harmless *to the record*. Side effects of a task that ran
-   twice are the task's business (idempotency, Brick 15).
+   twice are the task's business (idempotency, Brick 15). Cancelled jobs end
+   here too: cancelling one that waits only changes its row.
 3. Unknown task name, or a payload the task's model rejects: FAILED (these
    can never succeed, so running or retrying is pointless).
 4. PENDING or RETRYING (or RUNNING after a worker died) -> RUNNING, attempts + 1.
@@ -21,7 +22,12 @@ For each message (one at a time, highest priority lane first):
 6. The message is acknowledged once the outcome is recorded. If recording
    fails (database down), the message stays pending and runs again later.
 
-A shutdown mid-task (cancellation) records nothing: the job stays RUNNING
+Cancelling a running job (``cancel``): an async task is cancelled at its next
+``await`` and may clean up; a sync task runs in a thread, which can't be stopped, so it
+has to ask (``ctx.raise_if_cancelled()``). A task that finishes anyway is
+COMPLETED: the record says what happened, not what was wished for.
+
+A shutdown mid-task records nothing: the job stays RUNNING
 and its message pending, so it is delivered again and restarts.
 
 Sequential and single-process here; ``worker.py`` adds concurrency and fleets.
@@ -30,8 +36,9 @@ Sequential and single-process here; ``worker.py`` adds concurrency and fleets.
 import asyncio
 import json
 import logging
+import threading
 import traceback
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -43,7 +50,7 @@ from job_queue.broker import StreamBroker
 from job_queue.consumer import QueueConsumer, RejectMessage, RetryLater
 from job_queue.jobs import Job, JobError, JobStatus
 from job_queue.messages import PRIORITIES, Message
-from job_queue.registry import JobContext, TaskDefinition, TaskRegistry, UnknownTaskError
+from job_queue.registry import JobCancelled, JobContext, TaskDefinition, TaskRegistry, UnknownTaskError
 from job_queue.store import JobStore
 
 logger = logging.getLogger(__name__)
@@ -55,6 +62,13 @@ class RunnerStats:
     failed: int = 0  # gave up (dead-lettered)
     retried: int = 0  # failed attempts that will be retried
     duplicates: int = 0  # deliveries of jobs that had already finished
+    cancelled: int = 0  # stopped while running
+
+
+@dataclass
+class _Execution:
+    cancel: threading.Event = field(default_factory=threading.Event)
+    task: asyncio.Task | None = None  # the running coroutine (async tasks only)
 
 
 def _now() -> datetime:
@@ -77,7 +91,7 @@ class JobRunner:
         self.settings = broker.settings
         self.name = name
         self.stats = RunnerStats()
-        self.active: set[str] = set()  # ids of jobs executing now (reported in heartbeats)
+        self.active: dict[str, _Execution] = {}  # jobs executing now, by id (reported in heartbeats)
         self.consumer = QueueConsumer(
             broker, queue, name, self.execute, block_ms=block_ms, count=1, priorities=PRIORITIES
         )
@@ -90,6 +104,16 @@ class JobRunner:
         await self.consumer.start()
         return await self.consumer.poll_once(block_ms)
 
+    def cancel(self, job_id: str) -> None:
+        """Ask a job running here to stop (idempotent)."""
+        execution = self.active.get(job_id)
+        if execution is None or execution.cancel.is_set():
+            return
+        logger.info("Cancelling running job %s", job_id)
+        execution.cancel.set()
+        if execution.task is not None:
+            execution.task.cancel()
+
     async def execute(self, message: Message) -> None:
         job = await self.store.get(message.id)
         if job is None:
@@ -97,6 +121,9 @@ class JobRunner:
         if job.status.terminal:
             self.stats.duplicates += 1
             logger.info("Job %s is already %s; skipping duplicate delivery", job.id, job.status.value)
+            return
+        if job.cancel_requested_at is not None:  # asked to stop, but its worker died first
+            await self._cancelled(job)
             return
         if job.status is JobStatus.RETRYING and message.retry < job.failures:
             # The message of the attempt that failed, delivered again: its worker
@@ -128,29 +155,35 @@ class JobRunner:
             logger.warning("Job %s restarted (attempt %d): %d earlier attempt(s) did not finish",
                            job.id, running.attempts, interruptions)
 
+        execution = _Execution()
         context = JobContext(
             job_id=job.id, task=job.task, queue=job.queue, priority=job.priority, attempt=running.attempts,
             correlation_id=job.correlation_id, submitted_by=job.submitted_by,
+            scheduled_for=job.scheduled_for, _cancel=execution.cancel,
         )
         args = (payload, context) if task.wants_context else (payload,)
         timeout = task.timeout_seconds or self.settings.default_task_timeout_seconds
-        self.active.add(job.id)
+        self.active[job.id] = execution
         try:
-            await self._invoke(running, task, args, timeout, message)
+            await self._invoke(running, task, args, timeout, message, execution)
         finally:
-            self.active.discard(job.id)
+            self.active.pop(job.id, None)
 
     async def _invoke(
-        self, job: Job, task: TaskDefinition, args: tuple, timeout: float, message: Message
+        self, job: Job, task: TaskDefinition, args: tuple, timeout: float, message: Message,
+        execution: _Execution,
     ) -> None:
+        # A task of its own, so cancelling the job stops only the task function and
+        # never the recording of its outcome.
+        if task.is_async:
+            work = execution.task = asyncio.create_task(task.func(*args))
+        else:
+            # In a thread, so a blocking task can't stall the event loop. A
+            # timeout stops waiting for it but can't stop the thread itself.
+            work = asyncio.create_task(asyncio.to_thread(task.func, *args))
         try:
             async with asyncio.timeout(timeout) as deadline:
-                if task.is_async:
-                    result = await task.func(*args)
-                else:
-                    # In a thread, so a blocking task can't stall the event loop. A
-                    # timeout stops waiting for it but can't stop the thread itself.
-                    result = await asyncio.to_thread(task.func, *args)
+                result = await work
         except TimeoutError as exc:
             # Either our deadline, or the task's own TimeoutError (e.g. an HTTP client).
             error = (
@@ -158,6 +191,14 @@ class JobRunner:
                 if deadline.expired() else _error(exc)
             )
             await self._attempt_failed(job, task, message, exc, error)
+            return
+        except (asyncio.CancelledError, JobCancelled) as exc:
+            if asyncio.current_task().cancelling():
+                raise  # the worker is shutting down
+            if execution.cancel.is_set():
+                await self._cancelled(job)
+            else:  # raised by the task itself: a failure like any other
+                await self._attempt_failed(job, task, message, exc, _error(exc))
             return
         except Exception as exc:
             await self._attempt_failed(job, task, message, exc, _error(exc))
@@ -168,7 +209,7 @@ class JobRunner:
         logger.info("Job %s (%s) completed", job.id, job.task)
 
     async def _attempt_failed(
-        self, job: Job, task: TaskDefinition, message: Message, exc: Exception, error: JobError
+        self, job: Job, task: TaskDefinition, message: Message, exc: BaseException, error: JobError
     ) -> None:
         """Retry later (raises RetryLater) or give up."""
         policy = task.retry_policy(self.settings)
@@ -182,12 +223,19 @@ class JobRunner:
         # Recorded first, then scheduled. If we die in between, the message is
         # still pending and execute() schedules the retry when it is redelivered.
         if await self.store.mark_retrying(job.id, error, now, now + timedelta(seconds=delay)) is None:
-            self.stats.duplicates += 1  # another process moved the job on
+            await self._cancelled(job)  # cancelled while it ran (or another process moved it on)
             return
         self.stats.retried += 1
         logger.warning("Job %s failed (%d/%d): %s: %s; retrying in %.1fs",
                        job.id, failures, job.max_attempts, error.type, error.message, delay)
         raise RetryLater(message.model_copy(update={"retry": failures}), delay)
+
+    async def _cancelled(self, job: Job) -> None:
+        if await self.store.mark_cancelled(job.id, _now()) is None:
+            self.stats.duplicates += 1
+            return
+        self.stats.cancelled += 1
+        logger.info("Job %s (%s) cancelled", job.id, job.task)
 
     async def _fail(self, job_id: str, error: JobError) -> None:
         if await self.store.mark_failed(job_id, error, _now(), dead_letter=True) is None:

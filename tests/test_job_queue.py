@@ -390,6 +390,7 @@ async def test_priorities_go_to_separate_lanes_with_a_shared_hash_tag(broker) ->
 
 
 async def test_lanes_are_consumed_in_strict_priority_order(broker) -> None:
+    broker.settings.priority_policy = "strict"
     await _publish_lane(broker, "low", 1, 2)
     await _publish_lane(broker, "normal", 3, 4)
     await _publish_lane(broker, "high", 5, 6)

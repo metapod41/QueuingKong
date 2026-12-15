@@ -2,17 +2,20 @@
 
 * ``GET /tasks``: the tasks this deployment can run, with their payload schemas.
 * ``POST /jobs``: submit a job (202 Accepted, ``Location: /jobs/{id}``).
+* ``POST /jobs`` with ``delay_seconds`` or ``run_at``: the same, for later.
+* ``POST /jobs/{id}/cancel``: cancel a waiting job, stop a running one.
 * ``GET /jobs`` and ``GET /jobs/{id}``: your own jobs and their status.
 * ``GET /admin/jobs``, ``/admin/jobs/stats``, ``/admin/jobs/{id}``: everyone's (admin role).
 
 Another user's job answers 404, not 403, so job ids can't be probed.
 """
 
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError, model_validator
 
 from core.errors import error_response
 from gateway.auth.dependencies import CurrentPrincipal, require_roles
@@ -20,7 +23,14 @@ from gateway.auth.models import Principal, Role
 from gateway.queues import unavailable
 from gateway.rate_limiting.dependencies import RateLimited
 from job_queue.jobs import Job, JobFailure, JobStatus, JobView
-from job_queue.manager import EnqueueFailed, QueueManager, QueueNotConfigured, TaskNotAllowed
+from job_queue.manager import (
+    EnqueueFailed,
+    InvalidRunTime,
+    NotCancellable,
+    QueueManager,
+    QueueNotConfigured,
+    TaskNotAllowed,
+)
 from job_queue.messages import TASK_NAME, MessageTooLarge
 from job_queue.registry import UnknownTaskError
 from job_queue.store import JobQuery, JobStats
@@ -39,6 +49,14 @@ class SubmitJob(BaseModel):
     task: str = Field(pattern=TASK_NAME.pattern, examples=["demo.echo"])
     payload: dict[str, Any] = Field(default_factory=dict, examples=[{"text": "hello"}])
     priority: Literal["high", "normal", "low"] | None = Field(default=None, description="Default: the task's")
+    delay_seconds: float | None = Field(default=None, gt=0, le=3660 * 86_400, description="Run this much later")
+    run_at: AwareDatetime | None = Field(default=None, description="Run at this time (with a UTC offset)")
+
+    @model_validator(mode="after")
+    def _one_time(self) -> "SubmitJob":
+        if self.delay_seconds is not None and self.run_at is not None:
+            raise ValueError("give delay_seconds or run_at, not both")
+        return self
 
 
 class TaskInfo(BaseModel):
@@ -107,11 +125,16 @@ async def list_tasks(principal: CurrentPrincipal, jobs: Jobs) -> list[TaskInfo]:
     summary="Submit a job",
 )
 async def submit_job(body: SubmitJob, principal: CurrentPrincipal, jobs: Jobs, response: Response):  # noqa: ANN201
+    run_at = body.run_at
+    if body.delay_seconds is not None:
+        run_at = datetime.now(UTC) + timedelta(seconds=body.delay_seconds)
     try:
         job = await jobs.submit(
             body.task, body.payload, priority=body.priority, submitted_by=principal.user_id,
-            caller_roles={str(r) for r in principal.roles},
+            caller_roles={str(r) for r in principal.roles}, run_at=run_at,
         )
+    except InvalidRunTime as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
     except UnknownTaskError:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Task '{body.task}' is not registered") from None
     except TaskNotAllowed:
@@ -147,6 +170,27 @@ async def get_job(job_id: JobId, principal: CurrentPrincipal, jobs: Jobs) -> Job
 async def job_failures(job_id: JobId, principal: CurrentPrincipal, jobs: Jobs) -> list[JobFailure]:
     await _visible_job(jobs, job_id, principal)
     return await jobs.failures(job_id)
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=JobView, summary="Cancel a waiting job, or stop a running one")
+async def cancel_job(
+    job_id: JobId, principal: CurrentPrincipal, jobs: Jobs, request: Request, response: Response
+) -> JobView:
+    """200: cancelled. 202: it is running and has been asked to stop (async tasks
+    stop within about a second; a sync task has to cooperate, or it completes)."""
+    await _visible_job(jobs, job_id, principal)
+    try:
+        job = await jobs.cancel(job_id)
+    except NotCancellable as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+    if job is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Job '{job_id}' not found")
+    if job.status is not JobStatus.CANCELLED:
+        response.status_code = status.HTTP_202_ACCEPTED
+    if job.submitted_by != principal.user_id:  # an administrator stopped someone else's work
+        await request.app.state.audit.record(
+            request, "job.cancel", target_type="job", target_id=job_id, details={"task": job.task})
+    return JobView.of(job)
 
 
 @router.get("/jobs", response_model=JobList, summary="Your jobs, newest first")
